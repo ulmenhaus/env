@@ -125,14 +125,27 @@ def gather_max_lens(rows, base_cols=()):
     return max_lens
 
 
+# Column names jql's UI uses for a filter that searches every field ("?" in jql). The
+# filter starts with an empty column and switches to "Any field" once the user types.
+_ALL_FIELDS_COLUMNS = ("", "Any field")
+
+
 def _filter_matches(row, f):
     match_type = f.WhichOneof('match')
     if match_type == 'equal_match':
         values = row[f.column] if row[f.column] else [""]
         return (f.equal_match.value in values) ^ f.negated
     elif match_type == 'contains_match':
-        return (f.contains_match.value.lower() in "\n".join(
-            row.get(f.column, "")).lower()) ^ f.negated
+        query = f.contains_match.value.lower()
+        if f.column in _ALL_FIELDS_COLUMNS:
+            # Search across every user-visible field, matching if any contain the query
+            matches = any(
+                query in "\n".join(values).lower()
+                for field, values in row.items()
+                if not field.startswith("_"))
+        else:
+            matches = query in "\n".join(row.get(f.column, "")).lower()
+        return matches ^ f.negated
     elif match_type == 'in_match':
         values = row[f.column] if row[f.column] else [""]
         return bool(set(f.in_match.values) & set(values))
