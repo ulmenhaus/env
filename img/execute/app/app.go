@@ -80,7 +80,14 @@ func (t *Tool) Bind(g *gocui.Gui) error {
 		return err
 	}
 
-	if err := g.SetKeybinding("", gocui.KeyEsc, gocui.ModNone, cycler("feed")); err != nil {
+	escape := func(g *gocui.Gui, v *gocui.View) error {
+		cancelled, err := mv.CancelPrompt(g)
+		if err != nil || cancelled {
+			return err
+		}
+		return cycler("feed")(g, v)
+	}
+	if err := g.SetKeybinding("", gocui.KeyEsc, gocui.ModNone, escape); err != nil {
 		return err
 	}
 

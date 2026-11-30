@@ -257,8 +257,12 @@ class ActiveRemindersBackend(jql_pb2_grpc.JQLServicer):
                     },
                     insert_only=True,
                 ))
-        elif request.column == "Next Step":
+        elif request.column in ("Next Step", "Link"):
             prefix = f"- {_format_now()}"
+            if request.column == "Link" and "Link" in pk_map:
+                _, link = pk_map["Link"][0]
+                if link:
+                    prefix = f"{prefix} {link}"
             if "Next Step" in pk_map:
                 assn_pk, current = pk_map["Next Step"][0]
                 new_value = f"{prefix}\n{current}" if current else prefix

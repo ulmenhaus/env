@@ -1260,6 +1260,25 @@ func (mv *MainView) setPromptForNewEntry(g *gocui.Gui, v *gocui.View) error {
 	return nil
 }
 
+// CancelNewEntryPrompt closes the new task description prompt, if open,
+// discarding the description typed so far. It reports whether a prompt
+// was open.
+func (mv *MainView) CancelNewEntryPrompt(g *gocui.Gui) (bool, error) {
+	if mv.Mode != MainViewModePromptForNewEntry {
+		return false, nil
+	}
+	mv.newTaskDescription = ""
+	mv.Mode = MainViewModeListBar
+	err := g.DeleteView(timedb.NewTaskView)
+	if err != nil && err != gocui.ErrUnknownView {
+		return true, err
+	}
+	if _, err := g.SetCurrentView(mv.newTaskView); err != nil {
+		return true, err
+	}
+	return true, nil
+}
+
 func (mv *MainView) insertNewTask(g *gocui.Gui) error {
 	// TODO in addition to duplicating existing task fields (to get an appropriate coordinal) it'd be good to
 	/// run the pk setter on the new item so context is guaranteed to be correct

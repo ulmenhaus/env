@@ -402,6 +402,35 @@ func (mv *MainView) createNewPlanFromInput(g *gocui.Gui, v *gocui.View) error {
 	return nil
 }
 
+// CancelPrompt closes the attention cycle selection prompt or the
+// new plan description prompt, if either is open, discarding any input
+// typed so far. It reports whether a prompt was open.
+func (mv *MainView) CancelPrompt(g *gocui.Gui) (bool, error) {
+	if mv.MainViewMode == MainViewModeQueryingForTask {
+		mv.topicQ = ""
+		mv.queryCallback = nil
+		mv.MainViewMode = MainViewModeListBar
+		for _, name := range []string{timedb.QueryTasksView, timedb.QueryView} {
+			err := g.DeleteView(name)
+			if err != nil && err != gocui.ErrUnknownView {
+				return true, err
+			}
+		}
+		return true, nil
+	}
+	if mv.MainViewMode != MainViewModeQueryingForNewPlan {
+		return false, nil
+	}
+	mv.newPlanDescription = ""
+	mv.newPlanTaskPK = ""
+	mv.MainViewMode = MainViewModeListBar
+	err := g.DeleteView(timedb.NewPlanView)
+	if err != nil && err != gocui.ErrUnknownView {
+		return true, err
+	}
+	return true, nil
+}
+
 func (mv *MainView) createNewReminder(g *gocui.Gui, taskPK, checkText string) error {
 	dayPlan, err := mv.queryDayPlan()
 	if err != nil {
