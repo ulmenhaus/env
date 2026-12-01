@@ -3,20 +3,79 @@
 Export the vt.relatives identity view to markdown.
 
 Only works on vt.relatives broken down by Relation=w/ Identity.
-Writes generated markdown to exported.md in the working directory.
+Diagram fences are always rendered to images, then the markdown is written to
+exported.md in the working directory.
+
+Optional rendering (all outputs go to the working directory):
+
+  --project NAME   snippets/ subdirectory that bare ```external filenames resolve
+                   against (default: tls).
+  --template PATH  Also write exported.html using the given md2html template.
+  --pdf            Also render exported.pdf (via a headless Chromium daemon,
+                   see md2html.pdf) and show it with term-doc-viewer.
+  --browser        Open exported.html in the browser instead of making a PDF.
+
+--pdf and --browser require --template.
 """
 
+import argparse
+import pathlib
+import subprocess
 import sys
 
 from jql import macro
+from md2html import render
 from timedb.mdexport import generate_markdown
+
+MD_OUT = pathlib.Path("exported.md")
+HTML_OUT = pathlib.Path("exported.html")
+PDF_OUT = pathlib.Path("exported.pdf")
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="Export a timedb view to markdown")
+    parser.add_argument("--template", type=pathlib.Path, help="md2html template; enables HTML output")
+    parser.add_argument("--title", default="Timedb Export", help="HTML page title")
+    parser.add_argument("--project", default="tls",
+                        help="snippets/ subdirectory for external fences without a directory")
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument("--pdf", action="store_true", help="render a PDF and view it with term-doc-viewer")
+    output.add_argument("--browser", action="store_true", help="open the HTML in the browser")
+    args = parser.parse_args()
+    if (args.pdf or args.browser) and args.template is None:
+        parser.error("--pdf and --browser require --template")
+    return args
 
 
 def main():
+    args = parse_args()
+
     with macro.macro_interface(sys.stdin, sys.stdout) as iface:
         markdown = generate_markdown(iface)
-        with open("exported.md", "w") as f:
-            f.write(markdown)
+
+    # Expand external fences and render diagram fences (pic.py, m4, plt.py, schem.py) to
+    # images. NOTE we don't use render.inject_externals since its link resolution doesn't
+    # support timedb references.
+    markdown = render.render_diagrams(args.project, markdown)
+    MD_OUT.write_text(markdown, encoding="utf-8")
+
+    if args.template is None:
+        return
+
+    # Imported lazily so plain markdown export doesn't need the HTML toolchain.
+    from md2html.__main__ import render_html
+
+    template = args.template.read_text("utf-8")
+    html = render_html(markdown, title=args.title, template=template, disable_toc=False)
+    HTML_OUT.write_text(html, encoding="utf-8")
+
+    if args.browser:
+        subprocess.run(["open", str(HTML_OUT)], check=True)
+    elif args.pdf:
+        from md2html.pdf import html_to_pdf
+
+        html_to_pdf(HTML_OUT, PDF_OUT)
+        subprocess.run(["term-doc-viewer", "view", str(PDF_OUT)], check=True)
 
 
 if __name__ == "__main__":

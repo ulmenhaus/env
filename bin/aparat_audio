@@ -11,15 +11,16 @@ except ImportError:
     sys.exit(1)
 
 
-def download_audio(url: str, output: str = "%(title)s.%(ext)s", format: str = "mp3") -> None:
+def download_audio(url: str, output: str = "%(title)s.%(ext)s", format: str = "mp3",
+                   quality: str = "192", source_format: str = "bestaudio/best") -> None:
     ydl_opts = {
-        "format": "bestaudio/best",
+        "format": source_format,
         "outtmpl": output,
         "postprocessors": [
             {
                 "key": "FFmpegExtractAudio",
                 "preferredcodec": format,
-                "preferredquality": "192",
+                "preferredquality": quality,
             }
         ],
         "quiet": False,
@@ -37,9 +38,18 @@ def main() -> None:
     parser.add_argument("-f", "--format", default="mp3",
                         choices=["mp3", "m4a", "wav", "opus", "flac"],
                         help="Audio format (default: mp3)")
+    parser.add_argument("-q", "--quality", default="192",
+                        help="Output audio bitrate in kbps for lossy formats (default: 192)")
+    parser.add_argument("-s", "--source-format", default="bestaudio/best",
+                        help="yt-dlp format selector for the stream to download, e.g. 'worst' "
+                             "to fetch the smallest variant (default: bestaudio/best)")
     args = parser.parse_args()
 
-    download_audio(args.url, output=args.output, format=args.format)
+    try:
+        download_audio(args.url, output=args.output, format=args.format,
+                       quality=args.quality, source_format=args.source_format)
+    except yt_dlp.utils.DownloadError:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

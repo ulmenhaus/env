@@ -51,7 +51,7 @@ def render_pic(src):
                 "-w",
                 wd,
                 "-v",
-                "{}:{}".format(os.getenv("JQL_HOST_MOUNT_PREFIX") + wd, wd),
+                "{}:{}".format(os.getenv("JQL_HOST_MOUNT_PREFIX", "") + wd, wd),
                 "ulmenhaus/env",
                 src,
             ])
@@ -172,19 +172,28 @@ def group_fences(markdown):
     return grouped
 
 
-def render_diagrams(markdown):
-    """Renders diagram fences (pic.py, m4, plt.py, schem.py) to images and widget fences
-    (widget.py) to inline html, leaving the rest of the markdown untouched. Rendered sources and images are stored under build/."""
-    return "\n".join(render_pics(group_fences(markdown), {}))
+def render_diagrams(default_project, markdown):
+    """Expands external fences (contents loaded from snippets/), then renders diagram
+    fences (pic.py, m4, plt.py, schem.py) to images and widget fences (widget.py) to
+    inline html, leaving the rest of the markdown untouched. Rendered sources and images
+    are stored under build/."""
+    grouped, meta, src_dirs = expand_externals(default_project, group_fences(markdown))
+    return "\n".join(render_pics(grouped, meta, src_dirs))
 
 
 def inject_externals(default_project, markdown):
+    """render_diagrams plus resolution of @{nouns ...} links."""
+    return resolve_jql_links(render_diagrams(default_project, markdown))
+
+
+def expand_externals(default_project, grouped):
+    """Replaces each ```external fence in grouped with a fence holding the referenced
+    snippet's contents. Returns the new groups along with per-group meta (the external
+    fence's body) and source directories (for widgets), both keyed by group index."""
     suffix_to_language = {
         "py": "python",
         "v": "verilog",
     }
-    grouped = group_fences(markdown)
-
     final = []
     meta = {}
     src_dirs = {}
@@ -222,9 +231,7 @@ def inject_externals(default_project, markdown):
             group = "```{}\n{}\n```".format(
                 suffix_to_language.get(suffix, suffix), body)
         final.append(group)
-
-    final = render_pics(final, meta, src_dirs)
-    return resolve_jql_links("\n".join(final))
+    return final, meta, src_dirs
 
 
 def resolve_jql_links(base_markdown):
