@@ -47,6 +47,12 @@ def render_pic(src):
                 "run",
                 "-i",
                 "--rm",
+                # Run as the invoking user so rendered images aren't root-owned.
+                # Root-owned files can't be deleted or overwritten without sudo,
+                # and snap-confined apps (e.g. Ubuntu's chromium) may only read
+                # files in $HOME that the user owns.
+                "--user",
+                "{}:{}".format(os.getuid(), os.getgid()),
                 "--entrypoint=pp",
                 "-w",
                 wd,

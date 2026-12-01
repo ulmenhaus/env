@@ -1999,19 +1999,27 @@ func (mv *MainView) GetSelectedReminderArg0(g *gocui.Gui) (string, error) {
 // tasks. This surfaces to the top the items that are more likely to be
 // picked for today so that multiple instances from the same habit (e.g.
 // one task per remaining day of the week) don't all show at the top.
-func distinctActivitiesFirst(table *jqlpb.TableMeta, tasks []*jqlpb.Row) []*jqlpb.Row {
+// Activities matching any of the currently active tasks are never placed in
+// the first group since that activity is already being worked on.
+func distinctActivitiesFirst(table *jqlpb.TableMeta, tasks []*jqlpb.Row, activeTasks []*jqlpb.Row) []*jqlpb.Row {
 	actionField := api.IndexOfField(table.Columns, timedb.FieldAction)
 	directField := api.IndexOfField(table.Columns, timedb.FieldDirect)
 	indirectField := api.IndexOfField(table.Columns, timedb.FieldIndirect)
 	type activity struct{ action, direct, indirect string }
-	seen := map[activity]bool{}
-	var distinct, rest []*jqlpb.Row
-	for _, task := range tasks {
-		key := activity{
+	keyOf := func(task *jqlpb.Row) activity {
+		return activity{
 			action:   task.Entries[actionField].Formatted,
 			direct:   task.Entries[directField].Formatted,
 			indirect: task.Entries[indirectField].Formatted,
 		}
+	}
+	seen := map[activity]bool{}
+	for _, task := range activeTasks {
+		seen[keyOf(task)] = true
+	}
+	var distinct, rest []*jqlpb.Row
+	for _, task := range tasks {
+		key := keyOf(task)
 		if seen[key] {
 			rest = append(rest, task)
 			continue
@@ -2038,7 +2046,11 @@ func (mv *MainView) refreshView(g *gocui.Gui) error {
 		return err
 	}
 	mv.tasks = map[string]([]*jqlpb.Row){}
+	var activeTasks []*jqlpb.Row
 	for _, task := range active.Rows {
+		if task.Entries[statusField].Formatted == "Active" {
+			activeTasks = append(activeTasks, task)
+		}
 		span := task.Entries[spanField].Formatted
 		// qurater scope tasks are good to keep an eye on, but to keep the
 		// UX simple let's lump then in with the tasks for "this month"
@@ -2082,7 +2094,7 @@ func (mv *MainView) refreshView(g *gocui.Gui) error {
 			return (iRes < jRes) || ((iRes == jRes) && iDesc < jDesc)
 		})
 	}
-	mv.tasks[timedb.SpanWeek] = distinctActivitiesFirst(tasksTable, mv.tasks[timedb.SpanWeek])
+	mv.tasks[timedb.SpanWeek] = distinctActivitiesFirst(tasksTable, mv.tasks[timedb.SpanWeek], activeTasks)
 
 	var cy, oy int
 	view, err := g.View(timedb.TasksView)
