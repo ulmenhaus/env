@@ -2,6 +2,7 @@
 Markdown export for timedb vt.relatives identity view.
 """
 
+from jql import jql_pb2
 from timedb import schema, client_utils
 
 
@@ -143,14 +144,39 @@ def _generate_identity_markdown(dbms, item_full_pk):
     return markdown
 
 
+def relatives_request(item_full_pk, relation=schema.Values.RelationIdentity):
+    """
+    Build the vt.relatives request for item_full_pk (e.g. "nouns Foo") broken
+    down by the given relation, as the jql UI would when viewing that item.
+    """
+    return jql_pb2.ListRowsRequest(
+        table=schema.Tables.Relatives,
+        conditions=[
+            jql_pb2.Condition(requires=[
+                jql_pb2.Filter(
+                    column='-> Item',
+                    equal_match=jql_pb2.EqualMatch(value=item_full_pk),
+                ),
+            ]),
+        ],
+        group_by=jql_pb2.GroupBy(groupings=[
+            jql_pb2.RequestedGrouping(field="Relation", selected=relation),
+        ]),
+    )
+
+
 def generate_markdown(iface):
     """
     Generate markdown from a macro handle whose view is vt.relatives
     grouped by Relation=w/ Identity.
     """
-    dbms = iface.get_dbms()
-    request = iface.get_request()
+    return generate_markdown_for_request(iface.get_dbms(), iface.get_request())
 
+
+def generate_markdown_for_request(dbms, request):
+    """
+    Generate markdown for a vt.relatives request grouped by Relation.
+    """
     if request.table != schema.Tables.Relatives:
         raise ValueError(
             f"Only works on vt.relatives table, got: {request.table!r}")

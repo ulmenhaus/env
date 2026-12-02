@@ -2,9 +2,11 @@
 """
 Export the vt.relatives identity view to markdown.
 
-Only works on vt.relatives broken down by Relation=w/ Identity.
-Diagram fences are always rendered to images, then the markdown is written to
-exported.md in the working directory.
+Macro mode (default)
+--------------------
+Only works on vt.relatives broken down by Relation=w/ Identity. Diagram fences
+are always rendered to images, then the markdown is written to exported.md in
+the working directory.
 
 Optional rendering (all outputs go to the working directory):
 
@@ -16,20 +18,46 @@ Optional rendering (all outputs go to the working directory):
   --browser        Open exported.html in the browser instead of making a PDF.
 
 --pdf and --browser require --template.
+
+Daemon mode (--daemon)
+----------------------
+Runs an HTTP server that connects to a jql daemon over gRPC (--addr plus the
+optional --tls-* flags) and renders items on request. URLs take the form
+
+  /nouns {noun-pk}     e.g. http://localhost:9996/nouns%20Some%20Noun
+  /tasks {task-pk}
+
+Each page queries vt.relatives for the item with Relation=w/ Identity and
+renders it with --template, including diagrams and widgets. Rendered images
+live under build/ in the working directory and are served from /build/.
+@{nouns ...} and @{tasks ...} references become links to the corresponding
+page. --template is required in this mode.
 """
 
 import argparse
+import html
+import mimetypes
 import pathlib
+import re
 import subprocess
 import sys
+import traceback
+import urllib.parse
+from http import server
 
 from jql import macro
 from md2html import render
-from timedb.mdexport import generate_markdown
+from timedb import schema
+from timedb.mdexport import (generate_markdown, generate_markdown_for_request,
+                             relatives_request)
 
 MD_OUT = pathlib.Path("exported.md")
 HTML_OUT = pathlib.Path("exported.html")
 PDF_OUT = pathlib.Path("exported.pdf")
+
+DAEMON_TABLES = (schema.Tables.Nouns, schema.Tables.Tasks)
+REFERENCE_RE = re.compile(r"@\{(" + "|".join(DAEMON_TABLES) + r") ([^}]+)\}")
+BUILD_DIR = pathlib.Path("build")
 
 
 def parse_args():
@@ -41,14 +69,136 @@ def parse_args():
     output = parser.add_mutually_exclusive_group()
     output.add_argument("--pdf", action="store_true", help="render a PDF and view it with term-doc-viewer")
     output.add_argument("--browser", action="store_true", help="open the HTML in the browser")
+    output.add_argument("--daemon", action="store_true",
+                        help="serve /nouns {pk} and /tasks {pk} pages over HTTP")
+
+    daemon = parser.add_argument_group("daemon mode")
+    daemon.add_argument("--addr", help="jql daemon address, e.g. localhost:9999")
+    daemon.add_argument("--tls-cert", default="", help="client TLS certificate (PEM)")
+    daemon.add_argument("--tls-key", default="", help="client TLS private key (PEM)")
+    daemon.add_argument("--tls-ca", default="", help="CA certificate for the jql daemon (PEM)")
+    daemon.add_argument("--host", default="127.0.0.1", help="HTTP bind host (default: 127.0.0.1)")
+    daemon.add_argument("--port", type=int, default=9996, help="HTTP bind port (default: 9996)")
+
     args = parser.parse_args()
-    if (args.pdf or args.browser) and args.template is None:
-        parser.error("--pdf and --browser require --template")
+    if (args.pdf or args.browser or args.daemon) and args.template is None:
+        parser.error("--pdf, --browser, and --daemon require --template")
+    if args.daemon and not args.addr:
+        parser.error("--daemon requires --addr")
+    if len({bool(args.tls_cert), bool(args.tls_key), bool(args.tls_ca)}) != 1:
+        parser.error("--tls-cert, --tls-key, and --tls-ca must all be provided together")
     return args
+
+
+def render_html(markdown, title, template):
+    # Imported lazily so plain markdown export doesn't need the HTML toolchain.
+    from md2html.__main__ import render_html as md_render_html
+
+    return md_render_html(markdown, title=title, template=template, disable_toc=False)
+
+
+def item_url(table, pk):
+    return urllib.parse.quote(f"/{table} {pk}")
+
+
+def link_references(markdown):
+    """Turns @{nouns ...} and @{tasks ...} references outside of fences into
+    links to the corresponding daemon page."""
+
+    def link(match):
+        table, pk = match.groups()
+        return f"[{pk}]({item_url(table, pk)})"
+
+    groups = render.group_fences(markdown)
+    return "\n".join(
+        group if group.startswith("```") else REFERENCE_RE.sub(link, group)
+        for group in groups)
+
+
+def parse_item_path(path):
+    """Parses a request path like "/nouns Foo" (or "/nouns/Foo") into
+    (table, pk). Returns None if the path doesn't name a supported item."""
+    path = urllib.parse.unquote(urllib.parse.urlsplit(path).path).lstrip("/")
+    for table in DAEMON_TABLES:
+        for sep in (" ", "/"):
+            prefix = table + sep
+            if path.startswith(prefix) and path[len(prefix):]:
+                return table, path[len(prefix):]
+    return None
+
+
+def make_handler(dbms, template, project):
+
+    class Handler(server.BaseHTTPRequestHandler):
+
+        def do_GET(self):
+            path = urllib.parse.unquote(urllib.parse.urlsplit(self.path).path)
+            if path.startswith("/build/"):
+                return self._serve_build_file(path[len("/build/"):])
+            item = parse_item_path(self.path)
+            if item is None:
+                return self._send(404, "text/html", _usage_page())
+            try:
+                page = self._render_item(*item)
+            except Exception:
+                return self._send(500, "text/html", _error_page(traceback.format_exc()))
+            self._send(200, "text/html", page)
+
+        def _render_item(self, table, pk):
+            request = relatives_request(f"{table} {pk}")
+            markdown = generate_markdown_for_request(dbms, request)
+            markdown = render.render_diagrams(project, link_references(markdown))
+            return render_html(markdown, title=pk, template=template)
+
+        def _serve_build_file(self, rel):
+            root = BUILD_DIR.resolve()
+            target = (root / rel).resolve()
+            if root not in target.parents or not target.is_file():
+                return self._send(404, "text/plain", "not found")
+            content_type = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+            self._send(200, content_type, target.read_bytes())
+
+        def _send(self, code, content_type, body):
+            if isinstance(body, str):
+                body = body.encode("utf-8")
+                content_type += "; charset=utf-8"
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            # Pages reflect live db state so should never be served stale
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+    return Handler
+
+
+def _usage_page():
+    examples = "".join(f"<li><code>/{t} {{pk}}</code></li>" for t in DAEMON_TABLES)
+    return f"<html><body><h1>Not found</h1><p>Supported URLs:</p><ul>{examples}</ul></body></html>"
+
+
+def _error_page(tb):
+    return f"<html><body><h1>Render failed</h1><pre>{html.escape(tb)}</pre></body></html>"
+
+
+def run_daemon(args):
+    dbms = macro.stub_for_address(args.addr, args.tls_cert, args.tls_key, args.tls_ca)
+    template = args.template.read_text("utf-8")
+    # Single-threaded on purpose: diagram/widget rendering mutates process
+    # globals (sys.path, sys.modules) and shares build/ in the working directory.
+    httpd = server.HTTPServer((args.host, args.port), make_handler(dbms, template, args.project))
+    print(f"Serving timedb exports on http://{args.host}:{args.port}/", file=sys.stderr)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
 
 
 def main():
     args = parse_args()
+    if args.daemon:
+        return run_daemon(args)
 
     with macro.macro_interface(sys.stdin, sys.stdout) as iface:
         markdown = generate_markdown(iface)
@@ -62,12 +212,8 @@ def main():
     if args.template is None:
         return
 
-    # Imported lazily so plain markdown export doesn't need the HTML toolchain.
-    from md2html.__main__ import render_html
-
-    template = args.template.read_text("utf-8")
-    html = render_html(markdown, title=args.title, template=template, disable_toc=False)
-    HTML_OUT.write_text(html, encoding="utf-8")
+    html_doc = render_html(markdown, title=args.title, template=args.template.read_text("utf-8"))
+    HTML_OUT.write_text(html_doc, encoding="utf-8")
 
     if args.browser:
         subprocess.run(["open", str(HTML_OUT)], check=True)

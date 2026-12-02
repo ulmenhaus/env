@@ -9,6 +9,7 @@ RUN apt-get update && apt-get install -y  \
   curl \
 	docker.io \
 	dpic \
+	graphviz \
 	gmt-common \
 	golang \
 	m4 \
@@ -25,6 +26,7 @@ RUN pip3 install --break-system-packages --ignore-installed \
   GitPython \
   click \
   gitpython \
+  graphviz \
   grpcio \
   mcp \
   markdown \
@@ -34,8 +36,11 @@ RUN pip3 install --break-system-packages --ignore-installed \
   pandas \
   prompt-toolkit \
   protobuf \
+  pygments \
+  pymdown-extensions \
   python-chess \
   requests \
+  schemdraw \
   scipy \
   tabulate \
   termcolor \
