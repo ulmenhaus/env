@@ -16,6 +16,9 @@ Optional rendering (all outputs go to the working directory):
   --pdf            Also render exported.pdf (via a headless Chromium daemon,
                    see md2html.pdf) and show it with term-doc-viewer.
   --browser        Open exported.html in the browser instead of making a PDF.
+  --link-base URL  With --pdf, @{nouns ...} and @{tasks ...} references become
+                   links to that item's page on a daemon-mode server at URL
+                   (default: http://localhost:9996).
 
 --pdf and --browser require --template.
 
@@ -28,7 +31,9 @@ optional --tls-* flags) and renders items on request. URLs take the form
   /tasks {task-pk}
 
 Each page queries vt.relatives for the item with Relation=w/ Identity and
-renders it with --template, including diagrams and widgets. Rendered images
+renders it with --template, including diagrams and widgets. A "Relatives"
+section at the bottom then has a table per Relation holding that relation's
+vt.relatives rows. Rendered images
 live under build/ in the working directory and are served from /build/.
 @{nouns ...} and @{tasks ...} references become links to the corresponding
 page. --template is required in this mode.
@@ -49,7 +54,7 @@ from jql import macro
 from md2html import render
 from timedb import schema
 from timedb.mdexport import (generate_markdown, generate_markdown_for_request,
-                             relatives_request)
+                             generate_relatives_markdown, relatives_request)
 
 MD_OUT = pathlib.Path("exported.md")
 HTML_OUT = pathlib.Path("exported.html")
@@ -71,6 +76,9 @@ def parse_args():
     output.add_argument("--browser", action="store_true", help="open the HTML in the browser")
     output.add_argument("--daemon", action="store_true",
                         help="serve /nouns {pk} and /tasks {pk} pages over HTTP")
+
+    parser.add_argument("--link-base", default="http://localhost:9996",
+                        help="with --pdf, link noun/task references to this daemon-mode server")
 
     daemon = parser.add_argument_group("daemon mode")
     daemon.add_argument("--addr", help="jql daemon address, e.g. localhost:9999")
@@ -97,17 +105,18 @@ def render_html(markdown, title, template):
     return md_render_html(markdown, title=title, template=template, disable_toc=False)
 
 
-def item_url(table, pk):
-    return urllib.parse.quote(f"/{table} {pk}")
+def item_url(table, pk, base=""):
+    return base.rstrip("/") + urllib.parse.quote(f"/{table} {pk}")
 
 
-def link_references(markdown):
+def link_references(markdown, base=""):
     """Turns @{nouns ...} and @{tasks ...} references outside of fences into
-    links to the corresponding daemon page."""
+    links to the corresponding daemon page. base is prepended to the page's
+    path, e.g. so links from a PDF reach a running daemon."""
 
     def link(match):
         table, pk = match.groups()
-        return f"[{pk}]({item_url(table, pk)})"
+        return f"[{pk}]({item_url(table, pk, base)})"
 
     groups = render.group_fences(markdown)
     return "\n".join(
@@ -145,8 +154,11 @@ def make_handler(dbms, template, project):
             self._send(200, "text/html", page)
 
         def _render_item(self, table, pk):
-            request = relatives_request(f"{table} {pk}")
-            markdown = generate_markdown_for_request(dbms, request)
+            full_pk = f"{table} {pk}"
+            markdown = generate_markdown_for_request(dbms, relatives_request(full_pk))
+            relatives = generate_relatives_markdown(dbms, full_pk, link_items=True)
+            if relatives:
+                markdown += "\n" + relatives
             markdown = render.render_diagrams(project, link_references(markdown))
             return render_html(markdown, title=pk, template=template)
 
@@ -201,7 +213,10 @@ def main():
         return run_daemon(args)
 
     with macro.macro_interface(sys.stdin, sys.stdout) as iface:
-        markdown = generate_markdown(iface)
+        markdown = generate_markdown(iface, link_items=args.pdf)
+
+    if args.pdf:
+        markdown = link_references(markdown, args.link_base)
 
     # Expand external fences and render diagram fences (pic.py, m4, plt.py, schem.py) to
     # images. NOTE we don't use render.inject_externals since its link resolution doesn't

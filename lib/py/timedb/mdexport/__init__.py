@@ -72,10 +72,25 @@ def _format_as_named_sections(entries):
     return "\n".join(parts)
 
 
-def _generate_table_markdown(dbms, request, relation):
+def _table_cell(entry, link_items):
+    """Text for a vt.relatives entry in a markdown table cell. When link_items is
+    set, entries that reference a noun or task are emitted as @{table pk}
+    references so a renderer can turn them into links."""
+    if link_items and entry.link:
+        table = entry.link.split(" ", 1)[0]
+        if table in (schema.Tables.Nouns, schema.Tables.Tasks):
+            return f"@{{{entry.link}}}"
+    # Pipes would end the cell and newlines the row
+    text = entry.display_value or entry.formatted
+    return text.replace("|", "\\|").replace("\n", " ")
+
+
+def _table_lines(dbms, request, link_items=False):
+    """Lists all rows for a vt.relatives request and returns them as the lines
+    of a markdown table."""
     request.limit = 0
     response = dbms.ListRows(request)
-    primary, cmap = client_utils.list_rows_meta(response)
+    _, cmap = client_utils.list_rows_meta(response)
 
     cols = [
         col for col in response.columns
@@ -84,25 +99,52 @@ def _generate_table_markdown(dbms, request, relation):
     headers = [col.display_value or col.name for col in cols]
     col_indices = [cmap[col.name] for col in cols]
 
-    def cell(entry):
-        return entry.display_value or entry.formatted
-
-    rows = [
-        [cell(row.entries[i]) for i in col_indices]
-        for row in response.rows
-    ]
-
     lines = []
     lines.append("| " + " | ".join(headers) + " |")
     lines.append("| " + " | ".join("---" for _ in headers) + " |")
-    for row in rows:
-        lines.append("| " + " | ".join(row) + " |")
+    for row in response.rows:
+        cells = [_table_cell(row.entries[i], link_items) for i in col_indices]
+        lines.append("| " + " | ".join(cells) + " |")
+    return lines
 
+
+def _generate_table_markdown(dbms, request, relation, link_items=False):
     item_full_pk = client_utils.selected_target(request)
     _, pk = item_full_pk.split(" ", 1)
     markdown = f"# {pk} — {relation}\n\n"
-    markdown += "\n".join(lines) + "\n"
+    markdown += "\n".join(_table_lines(dbms, request, link_items)) + "\n"
     return markdown
+
+
+def _relations(dbms, item_full_pk):
+    """Returns the distinct values of Relation across item_full_pk's vt.relatives
+    rows. The grouping counts cover every row regardless of which relation is
+    selected, so a single (limited) request is enough."""
+    request = relatives_request(item_full_pk)
+    request.limit = 1
+    response = dbms.ListRows(request)
+    for grouping in response.groupings:
+        if grouping.field == "Relation":
+            # Rows without a relation can't be selected on their own
+            return sorted(value for value in grouping.values if value)
+    return []
+
+
+def generate_relatives_markdown(dbms, item_full_pk, link_items=False):
+    """
+    Markdown for a "Relatives" section with one table per Relation, each
+    holding exactly the vt.relatives rows for that relation. Returns "" when
+    the item has no relatives.
+    """
+    relations = _relations(dbms, item_full_pk)
+    if not relations:
+        return ""
+    parts = ["## Relatives"]
+    for relation in relations:
+        request = relatives_request(item_full_pk, relation)
+        parts.append(f"### {relation}")
+        parts.append("\n".join(_table_lines(dbms, request, link_items)))
+    return "\n\n".join(parts) + "\n"
 
 
 def _generate_identity_markdown(dbms, item_full_pk):
@@ -165,17 +207,20 @@ def relatives_request(item_full_pk, relation=schema.Values.RelationIdentity):
     )
 
 
-def generate_markdown(iface):
+def generate_markdown(iface, link_items=False):
     """
     Generate markdown from a macro handle whose view is vt.relatives
     grouped by Relation=w/ Identity.
     """
-    return generate_markdown_for_request(iface.get_dbms(), iface.get_request())
+    return generate_markdown_for_request(iface.get_dbms(), iface.get_request(),
+                                         link_items)
 
 
-def generate_markdown_for_request(dbms, request):
+def generate_markdown_for_request(dbms, request, link_items=False):
     """
-    Generate markdown for a vt.relatives request grouped by Relation.
+    Generate markdown for a vt.relatives request grouped by Relation. With
+    link_items, table cells referencing nouns or tasks are emitted as @{...}
+    references so they can be turned into links.
     """
     if request.table != schema.Tables.Relatives:
         raise ValueError(
@@ -195,4 +240,4 @@ def generate_markdown_for_request(dbms, request):
     if relation in [schema.Values.RelationIdentity, ""]:
         return _generate_identity_markdown(dbms, item_full_pk)
 
-    return _generate_table_markdown(dbms, request, relation)
+    return _generate_table_markdown(dbms, request, relation, link_items)
