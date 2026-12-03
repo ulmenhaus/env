@@ -16,10 +16,9 @@ from md2html import render
 def graphviz_format(source: str, language: str, class_name: str,
                     options: Dict[str, Any], md: markdown.Markdown,
                     **kwargs) -> str:
-    if not _GRAPHVIZ_AVAILABLE:
-        return fence_code_format(source, language, class_name, options, md,
-                                 **kwargs)
-
+    # NOTE superfences silently drops a fence whose formatter raises, leaving
+    # the raw source as paragraph text, so every failure (e.g. a syntax error
+    # or graphviz not being installed) must fall back to a plain code block.
     engine = options.get("engine", "dot")
     try:
         gv = graphviz.Source(source, engine=engine, format="svg")

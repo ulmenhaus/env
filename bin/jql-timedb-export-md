@@ -16,11 +16,14 @@ Optional rendering (all outputs go to the working directory):
   --pdf            Also render exported.pdf (via a headless Chromium daemon,
                    see md2html.pdf) and show it with term-doc-viewer.
   --browser        Open exported.html in the browser instead of making a PDF.
+                   With --port, nothing is rendered: the browser instead opens
+                   the selected item's page on the daemon-mode server at
+                   http://localhost:PORT.
   --link-base URL  With --pdf, @{nouns ...} and @{tasks ...} references become
                    links to that item's page on a daemon-mode server at URL
                    (default: http://localhost:9996).
 
---pdf and --browser require --template.
+--pdf and --browser (without --port) require --template.
 
 Daemon mode (--daemon)
 ----------------------
@@ -52,7 +55,7 @@ from http import server
 
 from jql import macro
 from md2html import render
-from timedb import schema
+from timedb import client_utils, schema
 from timedb.mdexport import (generate_markdown, generate_markdown_for_request,
                              generate_relatives_markdown, relatives_request)
 
@@ -63,6 +66,7 @@ PDF_OUT = pathlib.Path("exported.pdf")
 DAEMON_TABLES = (schema.Tables.Nouns, schema.Tables.Tasks)
 REFERENCE_RE = re.compile(r"@\{(" + "|".join(DAEMON_TABLES) + r") ([^}]+)\}")
 BUILD_DIR = pathlib.Path("build")
+DEFAULT_PORT = 9996
 
 
 def parse_args():
@@ -86,11 +90,14 @@ def parse_args():
     daemon.add_argument("--tls-key", default="", help="client TLS private key (PEM)")
     daemon.add_argument("--tls-ca", default="", help="CA certificate for the jql daemon (PEM)")
     daemon.add_argument("--host", default="127.0.0.1", help="HTTP bind host (default: 127.0.0.1)")
-    daemon.add_argument("--port", type=int, default=9996, help="HTTP bind port (default: 9996)")
+    daemon.add_argument("--port", type=int,
+                        help=f"HTTP bind port (default: {DEFAULT_PORT}); with --browser, the "
+                        "port of the daemon-mode server to open the selected item on")
 
     args = parser.parse_args()
-    if (args.pdf or args.browser or args.daemon) and args.template is None:
-        parser.error("--pdf, --browser, and --daemon require --template")
+    opens_daemon_page = args.browser and args.port is not None
+    if (args.pdf or args.daemon or (args.browser and not opens_daemon_page)) and args.template is None:
+        parser.error("--pdf, --browser (without --port), and --daemon require --template")
     if args.daemon and not args.addr:
         parser.error("--daemon requires --addr")
     if len({bool(args.tls_cert), bool(args.tls_key), bool(args.tls_ca)}) != 1:
@@ -118,10 +125,19 @@ def link_references(markdown, base=""):
         table, pk = match.groups()
         return f"[{pk}]({item_url(table, pk, base)})"
 
-    groups = render.group_fences(markdown)
-    return "\n".join(
-        group if group.startswith("```") else REFERENCE_RE.sub(link, group)
-        for group in groups)
+    # Fences can be indented (e.g. inside a list item) so track them by their
+    # stripped lines rather than with render.group_fences, which only sees
+    # fences at the start of a line. References inside a fence (e.g. in a
+    # graphviz label) must be left as is or they'd break its source.
+    lines = []
+    in_fence = False
+    for line in markdown.split("\n"):
+        if line.lstrip().startswith("```"):
+            in_fence = not in_fence
+            lines.append(line)
+        else:
+            lines.append(line if in_fence else REFERENCE_RE.sub(link, line))
+    return "\n".join(lines)
 
 
 def parse_item_path(path):
@@ -199,18 +215,34 @@ def run_daemon(args):
     template = args.template.read_text("utf-8")
     # Single-threaded on purpose: diagram/widget rendering mutates process
     # globals (sys.path, sys.modules) and shares build/ in the working directory.
-    httpd = server.HTTPServer((args.host, args.port), make_handler(dbms, template, args.project))
-    print(f"Serving timedb exports on http://{args.host}:{args.port}/", file=sys.stderr)
+    port = args.port if args.port is not None else DEFAULT_PORT
+    httpd = server.HTTPServer((args.host, port), make_handler(dbms, template, args.project))
+    print(f"Serving timedb exports on http://{args.host}:{port}/", file=sys.stderr)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         pass
 
 
+def open_daemon_page(port):
+    """Opens the item selected in the macro's vt.relatives view on a running
+    daemon-mode server instead of rendering anything locally."""
+    with macro.macro_interface(sys.stdin, sys.stdout) as iface:
+        item_full_pk = client_utils.selected_target(iface.get_request())
+    if item_full_pk is None:
+        raise ValueError("Could not determine target item from request")
+    table, pk = item_full_pk.split(" ", 1)
+    if table not in DAEMON_TABLES:
+        raise ValueError(f"The markdown daemon can't show items from {table!r}")
+    subprocess.run(["open", f"http://localhost:{port}" + item_url(table, pk)], check=True)
+
+
 def main():
     args = parse_args()
     if args.daemon:
         return run_daemon(args)
+    if args.browser and args.port is not None:
+        return open_daemon_page(args.port)
 
     with macro.macro_interface(sys.stdin, sys.stdout) as iface:
         markdown = generate_markdown(iface, link_items=args.pdf)

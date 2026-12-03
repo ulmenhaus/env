@@ -52,7 +52,15 @@ def _is_bulleted_list(entries):
 
 
 def _format_as_bullets(entries):
-    return "\n".join(f"* {entry}" for entry in entries)
+    parts = []
+    for entry in entries:
+        if entry.startswith("```"):
+            # A fence can't open on a bullet's first line, so give the entry
+            # (e.g. a diagram) its own block between the surrounding bullets
+            parts.append(f"\n{entry}\n")
+        else:
+            parts.append(f"* {entry}")
+    return "\n".join(parts)
 
 
 def _format_as_named_sections(entries):
