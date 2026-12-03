@@ -119,14 +119,6 @@ func alignTimeEstimates(lines []string, isItem []bool, estimates []string, await
 	return out
 }
 
-// TaskViewMode is the way in which tasks are presented
-type TaskViewMode int
-
-const (
-	TaskViewModeListBar TaskViewMode = iota
-	TaskViewModeListCycles
-)
-
 var (
 	ctx = context.Background()
 )
@@ -138,7 +130,6 @@ type MainView struct {
 	tables map[string]*jqlpb.TableMeta
 
 	MainViewMode MainViewMode
-	TaskViewMode TaskViewMode
 
 	// maps span to tasks of that span
 	tasks map[string]([]*jqlpb.Row)
@@ -833,7 +824,7 @@ func (mv *MainView) tabulatedTasks(g *gocui.Gui, v *gocui.View) ([]string, error
 		if mv.treeMode {
 			today, err = mv.treeTasks()
 		} else {
-			today, err = mv.todayTasks()
+			today = mv.todayTasks()
 		}
 		if err != nil {
 			return nil, err
@@ -854,7 +845,7 @@ func (mv *MainView) tabulatedTasks(g *gocui.Gui, v *gocui.View) ([]string, error
 					if mv.treeMode {
 						today, err = mv.treeTasks()
 					} else {
-						today, err = mv.todayTasks()
+						today = mv.todayTasks()
 					}
 					if err != nil {
 						return nil, err
@@ -900,46 +891,7 @@ func (mv *MainView) tabulatedTasks(g *gocui.Gui, v *gocui.View) ([]string, error
 	return toret, nil
 }
 
-func (mv *MainView) todayBreakdown() ([]DayItem, error) {
-	if mv.TaskViewMode != TaskViewModeListCycles {
-		return mv.today, nil
-	}
-	tasksTable := mv.tables[timedb.TableTasks]
-	today := []DayItem{}
-	for _, item := range mv.today {
-		// Fall back to using the item's description as its attention
-		// cycle if this is a one-off or we can't find its primary for some
-		// reason
-		brk := item.Description
-		meta := mv.today2item[item.ReminderArg0]
-		taskPK := meta.TaskPK
-		if taskPK == "" {
-			if info, ok := mv.reminderCache[item.ReminderArg0]; ok {
-				taskPK = info.taskPK
-			}
-		}
-		resp, err := mv.dbms.GetRow(ctx, &jqlpb.GetRowRequest{
-			Table: timedb.TableTasks,
-			Pk:    taskPK,
-		})
-		if err == nil {
-			task, err := mv.retrieveAttentionCycle(tasksTable, resp.Row)
-			if err == nil {
-				brk = task.Entries[api.GetPrimary(tasksTable.Columns)].Formatted
-			}
-		}
-		today = append(today, DayItem{
-			Break:        brk,
-			Description:  item.Description,
-			PK:           item.PK,
-			ReminderArg0: item.ReminderArg0,
-		})
-
-	}
-	return today, nil
-}
-
-func (mv *MainView) todayTasks() ([]string, error) {
+func (mv *MainView) todayTasks() []string {
 	tasks := []string{}
 	ix2item := map[int]DayItem{}
 	type brk struct {
@@ -949,11 +901,7 @@ func (mv *MainView) todayTasks() ([]string, error) {
 	}
 	brks := []*brk{}
 	currentBreak := &brk{}
-	breakdown, err := mv.todayBreakdown()
-	if err != nil {
-		return nil, err
-	}
-	for _, item := range breakdown {
+	for _, item := range mv.today {
 		if item.Break != currentBreak.description {
 			currentBreak = &brk{
 				description: item.Break,
@@ -987,7 +935,7 @@ func (mv *MainView) todayTasks() ([]string, error) {
 		}
 	}
 	mv.ix2item = ix2item
-	return alignTimeEstimates(tasks, isItem, estimates, awaiting), nil
+	return alignTimeEstimates(tasks, isItem, estimates, awaiting)
 }
 
 func (mv *MainView) saveContents(g *gocui.Gui, v *gocui.View) error {
@@ -1047,10 +995,6 @@ func (mv *MainView) SetKeyBindings(g *gocui.Gui) error {
 		return err
 	}
 	err = g.SetKeybinding(timedb.TasksView, 'h', gocui.ModNone, mv.prevSpan)
-	if err != nil {
-		return err
-	}
-	err = g.SetKeybinding(timedb.TasksView, 'a', gocui.ModNone, mv.switchModes)
 	if err != nil {
 		return err
 	}
@@ -2061,12 +2005,6 @@ func (mv *MainView) refreshView(g *gocui.Gui) error {
 		if task.Entries[statusField].Formatted == "Active" {
 			span = timedb.SpanDay
 		}
-		if mv.TaskViewMode == TaskViewModeListCycles {
-			task, err = mv.retrieveAttentionCycle(tasksTable, task)
-			if err != nil {
-				return err
-			}
-		}
 		mv.tasks[span] = append(mv.tasks[span], task)
 	}
 
@@ -2075,12 +2013,6 @@ func (mv *MainView) refreshView(g *gocui.Gui) error {
 		return err
 	}
 	for _, task := range pending {
-		if mv.TaskViewMode == TaskViewModeListCycles {
-			task, err = mv.retrieveAttentionCycle(tasksTable, task)
-			if err != nil {
-				return err
-			}
-		}
 		mv.tasks[timedb.SpanPending] = append(mv.tasks[timedb.SpanPending], task)
 	}
 	for span := range mv.tasks {
@@ -2459,17 +2391,6 @@ func (mv *MainView) retrieveAttentionCycle(table *jqlpb.TableMeta, task *jqlpb.R
 		}
 		task = resp.Rows[0]
 	}
-}
-
-func (mv *MainView) switchModes(g *gocui.Gui, v *gocui.View) error {
-	mv.justSwitchedGrouping = true
-	switch mv.TaskViewMode {
-	case TaskViewModeListBar:
-		mv.TaskViewMode = TaskViewModeListCycles
-	case TaskViewModeListCycles:
-		mv.TaskViewMode = TaskViewModeListBar
-	}
-	return mv.refreshView(g)
 }
 
 func (mv *MainView) toggleTreeMode(g *gocui.Gui, v *gocui.View) error {
