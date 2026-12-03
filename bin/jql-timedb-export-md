@@ -13,6 +13,8 @@ Optional rendering (all outputs go to the working directory):
   --project NAME   snippets/ subdirectory that bare ```external filenames resolve
                    against (default: tls).
   --template PATH  Also write exported.html using the given md2html template.
+                   --pdf and --browser write it regardless, using
+                   md2html's default_template.html when this isn't given.
   --pdf            Also render exported.pdf (via a headless Chromium daemon,
                    see md2html.pdf) and show it with term-doc-viewer.
   --browser        Open exported.html in the browser instead of making a PDF.
@@ -23,7 +25,6 @@ Optional rendering (all outputs go to the working directory):
                    links to that item's page on a daemon-mode server at URL
                    (default: http://localhost:9996).
 
---pdf and --browser (without --port) require --template.
 
 Daemon mode (--daemon)
 ----------------------
@@ -39,7 +40,7 @@ section at the bottom then has a table per Relation holding that relation's
 vt.relatives rows. Rendered images
 live under build/ in the working directory and are served from /build/.
 @{nouns ...} and @{tasks ...} references become links to the corresponding
-page. --template is required in this mode.
+page. --template defaults to md2html's default_template.html.
 """
 
 import argparse
@@ -67,11 +68,14 @@ DAEMON_TABLES = (schema.Tables.Nouns, schema.Tables.Tasks)
 REFERENCE_RE = re.compile(r"@\{(" + "|".join(DAEMON_TABLES) + r") ([^}]+)\}")
 BUILD_DIR = pathlib.Path("build")
 DEFAULT_PORT = 9996
+DEFAULT_TEMPLATE = pathlib.Path(render.__file__).parent / "default_template.html"
 
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Export a timedb view to markdown")
-    parser.add_argument("--template", type=pathlib.Path, help="md2html template; enables HTML output")
+    parser.add_argument("--template", type=pathlib.Path,
+                        help="md2html template; enables HTML output (default with --pdf, "
+                        "--browser, and --daemon: md2html's default_template.html)")
     parser.add_argument("--title", default="Timedb Export", help="HTML page title")
     parser.add_argument("--project", default="tls",
                         help="snippets/ subdirectory for external fences without a directory")
@@ -97,7 +101,7 @@ def parse_args():
     args = parser.parse_args()
     opens_daemon_page = args.browser and args.port is not None
     if (args.pdf or args.daemon or (args.browser and not opens_daemon_page)) and args.template is None:
-        parser.error("--pdf, --browser (without --port), and --daemon require --template")
+        args.template = DEFAULT_TEMPLATE
     if args.daemon and not args.addr:
         parser.error("--daemon requires --addr")
     if len({bool(args.tls_cert), bool(args.tls_key), bool(args.tls_ca)}) != 1:
