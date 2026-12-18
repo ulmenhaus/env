@@ -75,24 +75,17 @@ def apply_request_limits(rows, request):
 def apply_grouping(rows, request):
     if not (request.group_by and request.group_by.groupings):
         return rows, []
-    # Select a default value for each grouping if none is provided
-    field_to_selected = {}
-    for requested in request.group_by.groupings:
-        field = requested.field
-        selected = requested.selected
-        if selected:
-            field_to_selected[field] = selected
-            continue
-        for row in rows:
-            if row[field]:
-                field_to_selected[field] = row[field][0]
-                break
-
-    # Break up rows by groupings
+    # Break up rows by groupings, narrowing the rows with each grouping so
+    # that defaults for later groupings are chosen among the rows that remain
     groupings = []
     for requested in request.group_by.groupings:
         field = requested.field
-        selected = field_to_selected[field]
+        selected = requested.selected
+        if not selected:
+            # Select a default value if none is provided. Not every row
+            # necessarily has the field (e.g. heterogeneous virtual tables).
+            selected = next(
+                (row[field][0] for row in rows if row.get(field)), "")
         values = dict(
             collections.Counter(
                 map(lambda row: row[field][0]
@@ -111,7 +104,7 @@ def apply_grouping(rows, request):
             values=values,
             display_values=display_values,
         )
-        rows = [row for row in rows if selected in row[field]]
+        rows = [row for row in rows if selected in row.get(field, [])]
         groupings.append(grouping)
     return rows, groupings
 
