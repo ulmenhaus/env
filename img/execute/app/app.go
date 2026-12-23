@@ -92,7 +92,7 @@ func (t *Tool) Bind(g *gocui.Gui) error {
 	}
 
 	goToActiveReminder := func(g *gocui.Gui, v *gocui.View) error {
-		if mv.MainViewMode != ui.MainViewModeListBar {
+		if mv.MainViewMode != ui.MainViewModeListBar && !mv.InCalendar() {
 			mv.Edit(v, gocui.Key(0), 'a', gocui.ModNone)
 			return nil
 		}
@@ -119,7 +119,7 @@ func (t *Tool) Bind(g *gocui.Gui) error {
 	}
 
 	goToReminders := func(g *gocui.Gui, v *gocui.View) error {
-		if mv.MainViewMode != ui.MainViewModeListBar {
+		if mv.MainViewMode != ui.MainViewModeListBar && !mv.InCalendar() {
 			mv.Edit(v, gocui.Key(0), 'A', gocui.ModNone)
 			return nil
 		}
@@ -158,7 +158,7 @@ func (t *Tool) Bind(g *gocui.Gui) error {
 	}
 
 	goToSelectedPK := func(g *gocui.Gui, v *gocui.View) error {
-		if mv.MainViewMode != ui.MainViewModeListBar {
+		if mv.MainViewMode != ui.MainViewModeListBar && !mv.InCalendar() {
 			mv.Edit(v, gocui.Key(0), 'g', gocui.ModNone)
 			return nil
 		}

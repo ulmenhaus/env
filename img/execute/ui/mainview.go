@@ -28,6 +28,7 @@ const (
 	MainViewModeQueryingForNewPlan
 	MainViewModeQueryingForPlansSubset
 	MainViewModeQueryingForNounNextState
+	MainViewModeCalendar
 )
 
 const (
@@ -182,6 +183,10 @@ type MainView struct {
 	// bottom display data
 	weeklyIntention  string
 	weeklyTouchstone string
+
+	// calendar view state, kept after leaving the calendar so that it resumes
+	// on the same day
+	cal *calendarState
 }
 
 type DayItem struct {
@@ -286,6 +291,15 @@ func NewMainView(g *gocui.Gui, dbms api.JQL_DBMS, preselectTask string, injectMa
 func (mv *MainView) Reload(g *gocui.Gui, preselectTask string, injectMatchingTasks bool) error {
 	mv.preselectTask = preselectTask
 	mv.injectMatchingTasks = injectMatchingTasks
+	if mv.InCalendar() {
+		if preselectTask != "" {
+			// The preselection happens in the today view
+			return mv.exitCalendar(g)
+		}
+		if err := mv.loadCalendar(); err != nil {
+			return err
+		}
+	}
 	return mv.refreshView(g)
 }
 
@@ -373,6 +387,8 @@ func (mv *MainView) Layout(g *gocui.Gui) error {
 		return mv.queryForPlanSubsetLayout(g)
 	} else if mv.MainViewMode == MainViewModeQueryingForNounNextState {
 		return mv.queryForNounNextStateLayout(g)
+	} else if mv.MainViewMode == MainViewModeCalendar {
+		return mv.calendarLayout(g)
 	} else {
 		return mv.listTasksLayout(g)
 	}
@@ -397,6 +413,9 @@ func (mv *MainView) createNewPlanFromInput(g *gocui.Gui, v *gocui.View) error {
 // new plan description prompt, if either is open, discarding any input
 // typed so far. It reports whether a prompt was open.
 func (mv *MainView) CancelPrompt(g *gocui.Gui) (bool, error) {
+	if mv.InCalendar() && mv.cal.detailOpen {
+		return true, mv.calendarCloseDetail(g, nil)
+	}
 	if mv.MainViewMode == MainViewModeQueryingForTask {
 		mv.topicQ = ""
 		mv.queryCallback = nil
@@ -1073,6 +1092,9 @@ func (mv *MainView) SetKeyBindings(g *gocui.Gui) error {
 	if err := g.SetKeybinding(timedb.NextStateView, gocui.KeyEnter, gocui.ModNone, mv.selectNextNounState); err != nil {
 		return err
 	}
+	if err := mv.setCalendarKeyBindings(g); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -1591,6 +1613,13 @@ func (mv *MainView) GetTodayPlanPK() (string, error) {
 }
 
 func (mv *MainView) ResolveSelectedPK(g *gocui.Gui) (string, error) {
+	if mv.InCalendar() {
+		r := mv.cal.selectedReminder()
+		if r == nil || r.taskPK == "" {
+			return "", fmt.Errorf("no reminder selected")
+		}
+		return r.taskPK, nil
+	}
 	var cy, oy int
 	view, err := g.View(timedb.TasksView)
 	if err != nil && err != gocui.ErrUnknownView {
@@ -1921,6 +1950,12 @@ func (mv *MainView) setCursorToArg0(g *gocui.Gui, arg0 string) {
 }
 
 func (mv *MainView) GetSelectedReminderArg0(g *gocui.Gui) (string, error) {
+	if mv.InCalendar() {
+		if r := mv.cal.selectedReminder(); r != nil {
+			return r.id, nil
+		}
+		return "", nil
+	}
 	var cy, oy int
 	view, err := g.View(timedb.TasksView)
 	if err != nil && err != gocui.ErrUnknownView {

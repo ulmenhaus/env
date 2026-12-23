@@ -12,6 +12,7 @@ import (
 
 	"github.com/jroimartin/gocui"
 	"github.com/ulmenhaus/env/img/jql/api"
+	"github.com/ulmenhaus/env/lib/go/listwin"
 	"github.com/ulmenhaus/env/lib/go/timedb"
 	"github.com/ulmenhaus/env/proto/jql/jqlpb"
 	"golang.org/x/sync/errgroup"
@@ -68,6 +69,67 @@ type MainView struct {
 	newTaskDescription string
 	newTaskInsertionPK string
 	newTaskView        string
+
+	// lists holds the selection and scroll state of each list view, keyed
+	// by view name. Selection is tracked here rather than with the gocui
+	// cursor so that "+ n more" indicators can be rendered above and below
+	// a list that doesn't fit in its view.
+	lists map[string]*listState
+}
+
+// listState is the selected index and scroll offset of a list view
+type listState struct {
+	selected int
+	offset   int
+}
+
+// list returns the state for the named list view
+func (mv *MainView) list(name string) *listState {
+	if mv.lists == nil {
+		mv.lists = map[string]*listState{}
+	}
+	ls, ok := mv.lists[name]
+	if !ok {
+		ls = &listState{}
+		mv.lists[name] = ls
+	}
+	return ls
+}
+
+// selectedIx returns the index of the selected item in the named list view
+func (mv *MainView) selectedIx(name string) int {
+	return mv.list(name).selected
+}
+
+// renderList writes items to the view, windowed so the selected item is
+// visible with indicators for any items hidden above or below. The gocui
+// cursor is placed on the selected item's display row so that the view's
+// highlight marks it.
+func (mv *MainView) renderList(view *gocui.View, items []string) error {
+	ls := mv.list(view.Name())
+	if ls.selected >= len(items) {
+		ls.selected = len(items) - 1
+	}
+	if ls.selected < 0 {
+		ls.selected = 0
+	}
+	_, height := view.Size()
+	w := listwin.Compute(len(items), height, ls.selected, ls.offset)
+	ls.offset = w.Offset
+	lines, row := listwin.Lines(items, w, ls.selected)
+	for _, line := range lines {
+		fmt.Fprintf(view, "%s\n", line)
+	}
+	if err := view.SetOrigin(0, 0); err != nil {
+		return err
+	}
+	if row < 0 {
+		row = 0
+	}
+	// SetCursor only fails when the view is too small to hold any lines, in
+	// which case there's nothing to highlight anyway
+	view.SetCursor(0, row)
+	return nil
 }
 
 type domain struct {
@@ -407,16 +469,19 @@ func (mv *MainView) addFreshItem(g *gocui.Gui, v *gocui.View, status string) err
 	if err != nil {
 		return err
 	}
-	_, selectedResource := resources.Cursor()
+	selectedResource := mv.selectedIx(resources.Name())
 	nounsTable, ok := mv.tables[mv.renderTable(timedb.TableNouns)]
 	if !ok {
 		return fmt.Errorf("expected nouns table to exist")
 	}
 	feed := mv.id2channel[mv.renderDomains()[mv.selectedDomain].channels[selectedResource]]
 	entryName := feed.row.Entries[api.IndexOfField(nounsTable.Columns, timedb.FieldIdentifier)].Formatted
-	_, cy := v.Cursor()
-	_, oy := v.Origin()
-	item := mv.id2channel[entryName].status2items[timedb.StatusFresh][oy+cy]
+	ix := mv.selectedIx(v.Name())
+	freshItems := mv.id2channel[entryName].status2items[timedb.StatusFresh]
+	if ix >= len(freshItems) {
+		return nil
+	}
+	item := freshItems[ix]
 	fields := map[string]string{
 		timedb.FieldLink:        item.Link,
 		timedb.FieldParent:      entryName,
@@ -451,7 +516,7 @@ func (mv *MainView) addFreshItem(g *gocui.Gui, v *gocui.View, status string) err
 	}
 
 	channel := mv.id2channel[entryName]
-	channel.status2items[timedb.StatusFresh] = append(channel.status2items[timedb.StatusFresh][:oy+cy], channel.status2items[timedb.StatusFresh][oy+cy+1:]...)
+	channel.status2items[timedb.StatusFresh] = append(channel.status2items[timedb.StatusFresh][:ix], channel.status2items[timedb.StatusFresh][ix+1:]...)
 	return mv.refreshView(g)
 }
 
@@ -553,7 +618,9 @@ func (mv *MainView) pipelinesLayout(g *gocui.Gui) error {
 		return err
 	}
 	resourcesWidth := 40
-	pipeHeight := maxY / 4
+	// The four stage panes split the space below the domain bar, with the
+	// last one absorbing any remainder so it ends flush with the stats pane
+	pipeHeight := (maxY - (domainHeight + 1)) / 4
 	pipeOffset := func(i int) int {
 		return domainHeight + 1 + pipeHeight*i
 	}
@@ -569,7 +636,7 @@ func (mv *MainView) pipelinesLayout(g *gocui.Gui) error {
 	if err != nil && err != gocui.ErrUnknownView {
 		return err
 	}
-	stage1, err := g.SetView(timedb.Stage1View, resourcesWidth+1, pipeOffset(3), maxX-1, pipeOffset(3)+pipeHeight-1)
+	stage1, err := g.SetView(timedb.Stage1View, resourcesWidth+1, pipeOffset(3), maxX-1, maxY-1)
 	if err != nil && err != gocui.ErrUnknownView {
 		return err
 	}
@@ -604,10 +671,7 @@ func (mv *MainView) pipelinesLayout(g *gocui.Gui) error {
 	if mv.channelToSelect != "" {
 		for ix, name := range mv.renderDomains()[mv.selectedDomain].channels {
 			if name == mv.channelToSelect {
-				err = resources.SetCursor(0, ix)
-				if err != nil {
-					return err
-				}
+				mv.list(timedb.ResourcesView).selected = ix
 			}
 		}
 		mv.channelToSelect = ""
@@ -615,6 +679,7 @@ func (mv *MainView) pipelinesLayout(g *gocui.Gui) error {
 	if len(mv.renderDomains()) == 0 {
 		return nil
 	}
+	resourceLines := []string{}
 	for ix, name := range mv.renderDomains()[mv.selectedDomain].channels {
 		channel := mv.id2channel[name]
 		description := channel.row.Entries[api.IndexOfField(nounsTable.Columns, timedb.FieldNounDescription)].Formatted
@@ -622,35 +687,44 @@ func (mv *MainView) pipelinesLayout(g *gocui.Gui) error {
 			description += fmt.Sprintf(" %s(%d)%s", boldTextEscape, len(channel.status2items[timedb.StatusFresh]), resetEscape)
 		}
 		// If resources are not selected we'll bold the selected channel
-		_, cy := resources.Cursor()
-		_, oy := resources.Origin()
-		if !resourcesSelected && ix == (cy+oy) {
-			fmt.Fprintf(resources, "  %s%s%s\n", boldTextEscape, description, resetEscape)
+		if !resourcesSelected && ix == mv.selectedIx(timedb.ResourcesView) {
+			resourceLines = append(resourceLines, fmt.Sprintf("  %s%s%s", boldTextEscape, description, resetEscape))
 		} else {
-			fmt.Fprintf(resources, "  %s\n", description)
+			resourceLines = append(resourceLines, fmt.Sprintf("  %s", description))
 		}
+	}
+	if err := mv.renderList(resources, resourceLines); err != nil {
+		return err
 	}
 	channel, err := mv.selectedChannel(g)
 	if err != nil {
 		return err
 	}
+	if channel == nil {
+		return nil
+	}
 
-	for status, items := range channel.status2items {
-		for _, item := range items {
-			stages := mv.status2stage(channel)
-			stage, ok := stages[status]
-			if !ok {
+	stages := mv.status2stage(channel)
+	for _, stage := range []string{timedb.Stage1View, timedb.Stage2View, timedb.Stage3View, timedb.Stage4View} {
+		view, err := g.View(stage)
+		if err != nil {
+			return err
+		}
+		lines := []string{}
+		for status, items := range channel.status2items {
+			if stages[status] != stage {
 				continue
 			}
-			view, err := g.View(stage)
-			if err != nil {
-				return err
+			for _, item := range items {
+				padding := item.Coordinal
+				if padding == "" {
+					padding = "   "
+				}
+				lines = append(lines, fmt.Sprintf("  %s\t%s", padding, item.Description))
 			}
-			padding := item.Coordinal
-			if padding == "" {
-				padding = "   "
-			}
-			fmt.Fprintf(view, "  %s\t%s\n", padding, item.Description)
+		}
+		if err := mv.renderList(view, lines); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -798,14 +872,16 @@ func (mv *MainView) moveDownInPipe(g *gocui.Gui, v *gocui.View) error {
 	if name == timedb.ResourcesView || name == timedb.StatusFresh {
 		return nil
 	}
-	_, cy := v.Cursor()
-	_, oy := v.Origin()
+	ix := mv.selectedIx(name)
 	channel, err := mv.selectedChannel(g)
-	if err != nil {
+	if err != nil || channel == nil {
 		return err
 	}
 	stage2status := reverseMap(mv.status2stage(channel))
-	pk := channel.status2items[stage2status[name]][oy+cy].Identifier
+	if ix >= len(channel.status2items[stage2status[name]]) {
+		return nil
+	}
+	pk := channel.status2items[stage2status[name]][ix].Identifier
 	_, err = mv.dbms.IncrementEntry(ctx, &jqlpb.IncrementEntryRequest{
 		Table:  mv.renderTable(timedb.TableNouns),
 		Pk:     pk,
@@ -818,8 +894,8 @@ func (mv *MainView) moveDownInPipe(g *gocui.Gui, v *gocui.View) error {
 	// The taxonomy view's backend swaps the item with its neighbor itself
 	// (keeping the order of the underlying project plan consistent), so
 	// only one request is needed there
-	if mv.DomainSet != MainViewInitiativesDomains && oy+cy+1 < len(channel.status2items[stage2status[name]]) {
-		successor := channel.status2items[stage2status[name]][oy+cy+1].Identifier
+	if mv.DomainSet != MainViewInitiativesDomains && ix+1 < len(channel.status2items[stage2status[name]]) {
+		successor := channel.status2items[stage2status[name]][ix+1].Identifier
 		_, err = mv.dbms.IncrementEntry(ctx, &jqlpb.IncrementEntryRequest{
 			Table:  mv.renderTable(timedb.TableNouns),
 			Pk:     successor,
@@ -841,14 +917,16 @@ func (mv *MainView) moveUpInPipe(g *gocui.Gui, v *gocui.View) error {
 	if name == timedb.ResourcesView || name == timedb.StatusFresh {
 		return nil
 	}
-	_, cy := v.Cursor()
-	_, oy := v.Origin()
+	ix := mv.selectedIx(name)
 	channel, err := mv.selectedChannel(g)
-	if err != nil {
+	if err != nil || channel == nil {
 		return err
 	}
 	stage2status := reverseMap(mv.status2stage(channel))
-	pk := channel.status2items[stage2status[name]][oy+cy].Identifier
+	if ix >= len(channel.status2items[stage2status[name]]) {
+		return nil
+	}
+	pk := channel.status2items[stage2status[name]][ix].Identifier
 	_, err = mv.dbms.IncrementEntry(ctx, &jqlpb.IncrementEntryRequest{
 		Table:  mv.renderTable(timedb.TableNouns),
 		Pk:     pk,
@@ -861,8 +939,8 @@ func (mv *MainView) moveUpInPipe(g *gocui.Gui, v *gocui.View) error {
 	// The taxonomy view's backend swaps the item with its neighbor itself
 	// (keeping the order of the underlying project plan consistent), so
 	// only one request is needed there
-	if mv.DomainSet != MainViewInitiativesDomains && oy+cy-1 >= 0 {
-		predecessor := channel.status2items[stage2status[name]][oy+cy-1].Identifier
+	if mv.DomainSet != MainViewInitiativesDomains && ix-1 >= 0 {
+		predecessor := channel.status2items[stage2status[name]][ix-1].Identifier
 		_, err = mv.dbms.IncrementEntry(ctx, &jqlpb.IncrementEntryRequest{
 			Table:  mv.renderTable(timedb.TableNouns),
 			Pk:     predecessor,
@@ -884,30 +962,30 @@ func (mv *MainView) moveDown(g *gocui.Gui, v *gocui.View) error {
 	if name == timedb.ResourcesView {
 		return nil
 	}
-	_, cy := v.Cursor()
-	_, oy := v.Origin()
+	ix := mv.selectedIx(name)
 	nounsTable, ok := mv.tables[mv.renderTable(timedb.TableNouns)]
 	if !ok {
 		return fmt.Errorf("Expected to find nouns table")
 	}
 	channel, err := mv.selectedChannel(g)
-	if err != nil {
+	if err != nil || channel == nil {
 		return err
 	}
 	stage2status := reverseMap(mv.status2stage(channel))
-	pk := channel.status2items[stage2status[name]][oy+cy].Identifier
+	if ix >= len(channel.status2items[stage2status[name]]) {
+		return nil
+	}
+	pk := channel.status2items[stage2status[name]][ix].Identifier
 	if stage2status[name] == timedb.StatusFresh {
 		resources, err := g.View(timedb.ResourcesView)
 		if err != nil {
 			return err
 		}
-		_, roy := resources.Origin()
-		_, rcy := resources.Cursor()
-		row := mv.id2channel[mv.renderDomains()[mv.selectedDomain].channels[roy+rcy]].row
+		row := mv.id2channel[mv.renderDomains()[mv.selectedDomain].channels[mv.selectedIx(resources.Name())]].row
 		entryName := row.Entries[api.IndexOfField(nounsTable.Columns, timedb.FieldIdentifier)].Formatted
 		mv.ignored[entryName][pk] = true
 		channel := mv.id2channel[entryName]
-		channel.status2items[timedb.StatusFresh] = append(channel.status2items[timedb.StatusFresh][:oy+cy], channel.status2items[timedb.StatusFresh][oy+cy+1:]...)
+		channel.status2items[timedb.StatusFresh] = append(channel.status2items[timedb.StatusFresh][:ix], channel.status2items[timedb.StatusFresh][ix+1:]...)
 	} else {
 		_, err = mv.dbms.IncrementEntry(ctx, &jqlpb.IncrementEntryRequest{
 			Table:  mv.renderTable(timedb.TableNouns),
@@ -954,9 +1032,11 @@ func (mv *MainView) setStatus(g *gocui.Gui, v *gocui.View, status string) error 
 	if stage2status[name] == timedb.StatusFresh {
 		return mv.addFreshItem(g, v, status)
 	}
-	_, cy := v.Cursor()
-	_, oy := v.Origin()
-	pk := channel.status2items[stage2status[name]][oy+cy].Identifier
+	ix := mv.selectedIx(name)
+	if ix >= len(channel.status2items[stage2status[name]]) {
+		return nil
+	}
+	pk := channel.status2items[stage2status[name]][ix].Identifier
 	_, err = mv.dbms.WriteRow(ctx, &jqlpb.WriteRowRequest{
 		Table: mv.renderTable(timedb.TableNouns),
 		Pk:    pk,
@@ -988,9 +1068,11 @@ func (mv *MainView) moveUp(g *gocui.Gui, v *gocui.View) error {
 	if status == timedb.StatusFresh {
 		return mv.addFreshItem(g, v, timedb.StatusIdea)
 	}
-	_, cy := v.Cursor()
-	_, oy := v.Origin()
-	pk := channel.status2items[stage2status[name]][oy+cy].Identifier
+	ix := mv.selectedIx(name)
+	if ix >= len(channel.status2items[status]) {
+		return nil
+	}
+	pk := channel.status2items[status][ix].Identifier
 	_, err = mv.dbms.IncrementEntry(ctx, &jqlpb.IncrementEntryRequest{
 		Table:  mv.renderTable(timedb.TableNouns),
 		Pk:     pk,
@@ -1037,16 +1119,11 @@ func (mv *MainView) cursorDown(g *gocui.Gui, v *gocui.View) error {
 		stage2status := reverseMap(mv.status2stage(channel))
 		max = len(channel.status2items[stage2status[v.Name()]])
 	}
-	cx, cy := v.Cursor()
-	ox, oy := v.Origin()
-	if cy+oy+1 >= max {
+	ls := mv.list(v.Name())
+	if ls.selected+1 >= max {
 		return nil
 	}
-	if err := v.SetCursor(cx, cy+1); err != nil {
-		if err := v.SetOrigin(ox, oy+1); err != nil {
-			return err
-		}
-	}
+	ls.selected++
 	return mv.refreshView(g)
 }
 
@@ -1054,28 +1131,24 @@ func (mv *MainView) cursorUp(g *gocui.Gui, v *gocui.View) error {
 	if v == nil {
 		return nil
 	}
-	ox, oy := v.Origin()
-	cx, cy := v.Cursor()
-	if err := v.SetCursor(cx, cy-1); err != nil && oy > 0 {
-		if err := v.SetOrigin(ox, oy-1); err != nil {
-			return err
-		}
+	ls := mv.list(v.Name())
+	if ls.selected > 0 {
+		ls.selected--
 	}
 	return mv.refreshView(g)
 }
 
 func (mv *MainView) GetSelectedPK(g *gocui.Gui, v *gocui.View) (string, error) {
-	_, cy := v.Cursor()
-	_, oy := v.Origin()
+	ix := mv.selectedIx(v.Name())
 	if v.Name() == timedb.ResourcesView {
 		nounsTable, ok := mv.tables[mv.renderTable(timedb.TableNouns)]
 		if !ok {
 			return "", fmt.Errorf("expected nouns table to exist")
 		}
 		if mv.DomainSet == MainViewInitiativesDomains {
-			return mv.id2channel[mv.renderDomains()[mv.selectedDomain].channels[oy+cy]].row.Entries[api.IndexOfField(nounsTable.Columns, timedb.FieldNounDescription)].Formatted, nil
+			return mv.id2channel[mv.renderDomains()[mv.selectedDomain].channels[ix]].row.Entries[api.IndexOfField(nounsTable.Columns, timedb.FieldNounDescription)].Formatted, nil
 		}
-		return mv.id2channel[mv.renderDomains()[mv.selectedDomain].channels[oy+cy]].row.Entries[api.IndexOfField(nounsTable.Columns, timedb.FieldIdentifier)].Formatted, nil
+		return mv.id2channel[mv.renderDomains()[mv.selectedDomain].channels[ix]].row.Entries[api.IndexOfField(nounsTable.Columns, timedb.FieldIdentifier)].Formatted, nil
 	} else {
 		channel, err := mv.selectedChannel(g)
 		if err != nil {
@@ -1083,10 +1156,10 @@ func (mv *MainView) GetSelectedPK(g *gocui.Gui, v *gocui.View) (string, error) {
 		}
 		stage2status := reverseMap(mv.status2stage(channel))
 		items := channel.status2items[stage2status[v.Name()]]
-		if oy+cy >= len(items) {
+		if ix >= len(items) {
 			return "", nil
 		}
-		return items[oy+cy].Identifier, nil
+		return items[ix].Identifier, nil
 	}
 }
 
@@ -1159,21 +1232,14 @@ func (mv *MainView) refreshView(g *gocui.Gui) error {
 }
 
 func (mv *MainView) selectedChannel(g *gocui.Gui) (*channel, error) {
-	var cy, oy int
-	view, err := g.View(timedb.ResourcesView)
-	if err != nil && err != gocui.ErrUnknownView {
-		return nil, err
-	} else if err == nil {
-		_, cy = view.Cursor()
-		_, oy = view.Origin()
-	}
+	ix := mv.selectedIx(timedb.ResourcesView)
 	if len(mv.renderDomains()) == 0 {
 		return nil, nil
 	}
-	if oy+cy >= len(mv.renderDomains()[mv.selectedDomain].channels) {
+	if ix >= len(mv.renderDomains()[mv.selectedDomain].channels) {
 		return nil, nil
 	}
-	return mv.id2channel[mv.renderDomains()[mv.selectedDomain].channels[oy+cy]], nil
+	return mv.id2channel[mv.renderDomains()[mv.selectedDomain].channels[ix]], nil
 }
 
 func (mv *MainView) statsContents(g *gocui.Gui) ([]byte, error) {
@@ -1340,16 +1406,7 @@ func (mv *MainView) allCounts() map[string]int {
 // when user switches the selected domain
 func (mv *MainView) resetView(g *gocui.Gui) error {
 	for _, viewName := range []string{timedb.ResourcesView, timedb.Stage1View, timedb.Stage2View, timedb.Stage3View, timedb.Stage4View} {
-		view, err := g.View(viewName)
-		if err != nil {
-			return err
-		}
-		if err := view.SetCursor(0, 0); err != nil {
-			return err
-		}
-		if err := view.SetOrigin(0, 0); err != nil {
-			return err
-		}
+		*mv.list(viewName) = listState{}
 	}
 	if _, err := g.SetCurrentView(timedb.ResourcesView); err != nil {
 		return err
