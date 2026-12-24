@@ -158,3 +158,20 @@ func TestSingleCommandProcedures(t *testing.T) {
 		}
 	}
 }
+
+func TestTemplateRequestIncludesTheTask(t *testing.T) {
+	mv := newTestView(t, nil)
+	filters := mv.templateRequest(lang).Conditions[0].Requires
+	got := map[string]string{}
+	for _, f := range filters {
+		got[f.Column] = f.GetEqualMatch().Value
+	}
+	want := map[string]string{"-> Item": lang, "-> Task": "tasks " + taskPK}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("filters = %v, want %v", got, want)
+	}
+	mv.taskPK = ""
+	if n := len(mv.templateRequest(lang).Conditions[0].Requires); n != 1 {
+		t.Errorf("%d filters without a task, want just the template", n)
+	}
+}

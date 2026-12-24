@@ -10,6 +10,7 @@ import (
 
 	"github.com/jroimartin/gocui"
 	"github.com/ulmenhaus/env/img/codenav/ui"
+	"github.com/ulmenhaus/env/lib/go/fds"
 )
 
 func main() {
@@ -29,6 +30,8 @@ func main() {
 	if err != nil {
 		panic(err)
 	}
+	// keep programs the tool runs from inheriting its terminal
+	fds.CloseOnExecAll()
 	defer g.Close()
 
 	g.InputEsc = true

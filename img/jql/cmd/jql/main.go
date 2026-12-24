@@ -11,6 +11,7 @@ import (
 	"github.com/ulmenhaus/env/img/jql/api"
 	"github.com/ulmenhaus/env/img/jql/app"
 	"github.com/ulmenhaus/env/img/jql/cli"
+	"github.com/ulmenhaus/env/lib/go/fds"
 	"github.com/ulmenhaus/env/proto/jql/jqlpb"
 	"google.golang.org/grpc"
 )
@@ -111,6 +112,8 @@ func runUI(cfg *cli.JQLConfig, dbms api.JQL_DBMS) error {
 	if err != nil {
 		return err
 	}
+	// keep programs the tool runs from inheriting its terminal
+	fds.CloseOnExecAll()
 	defer g.Close()
 
 	g.SetManagerFunc(tool.Layout)

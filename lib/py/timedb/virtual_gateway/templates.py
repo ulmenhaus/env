@@ -12,6 +12,12 @@ e.g. a dimension of @{nouns Mood} is referenced as {Mood}. The name between
 the braces is taken literally (so pks like "[schemas] Topic" work) and {{ / }}
 produce literal braces. Dimensions that haven't been populated yet are left
 as-is in the rendered text.
+
+A query may also give the task the template is being filled out for with a
+filter on the "-> Task" column (e.g. -> Task = tasks <pk>, as the runner
+does when opening a template for a task). Every dimension whose schema has a
+.ValueSet of tasks (e.g. @{tasks *}) is then populated with a reference to
+that task, overriding any value populated for it.
 """
 
 import collections
@@ -25,6 +31,7 @@ from jql import jql_pb2, jql_pb2_grpc
 TEMPLATE_CLASS = "Template"
 TABLE_NAME = "vt.templates"
 TARGET_COLUMN = "-> Item"
+TASK_COLUMN = "-> Task"
 TEXT_COLUMN = "Text"
 
 
@@ -48,14 +55,15 @@ class TemplatesBackend(jql_pb2_grpc.JQLServicer):
                 candidates=client_utils.nouns_with_class(
                     self.client, TEMPLATE_CLASS),
             )
-        rows, schema2values = self._query_templates(targets)
+        task, request = _take_task_context(request)
+        rows, schema2values = self._query_templates(targets, task)
         return common.list_rows(TABLE_NAME,
                                 rows,
                                 request,
                                 values=schema2values,
                                 client=self.client)
 
-    def _query_templates(self, targets):
+    def _query_templates(self, targets, task=None):
         template_fields, _ = client_utils.get_fields_for_items(
             self.client, "", targets, fields=['Schema', 'Text'])
         template_to_profile = {
@@ -68,11 +76,24 @@ class TemplatesBackend(jql_pb2_grpc.JQLServicer):
         all_dimensions = set().union(*profile_to_dimensions.values())
         schema2values = schema_values.get_values_for_schemas(
             self.client, all_dimensions)
+        # TODO the task is the only context so far but this could be
+        # generalized to any entry the template is filled out for (e.g.
+        # populating a dimension whose value set is @{nouns X} with the
+        # task's direct or indirect object if it's a child or member of X)
+        context_values = {}
+        if task:
+            task_ref = client_utils.foreign_pk(
+                *client_utils.parse_full_pk(task))
+            context_values = {
+                dimension: task_ref
+                for dimension in _task_dimensions(self.client, all_dimensions)
+            }
         rows = {}
         for template, fields in template_fields.items():
             dimensions = profile_to_dimensions.get(
                 template_to_profile.get(template), [])
-            populated = self.state[template]
+            # The context overrides any values populated by the user
+            populated = {**self.state[template], **context_values}
             row = {
                 "_pk": [template],
                 TARGET_COLUMN: [template],
@@ -97,6 +118,47 @@ class TemplatesBackend(jql_pb2_grpc.JQLServicer):
                 continue
             populated[field] = value
         return jql_pb2.WriteRowResponse()
+
+
+def _take_task_context(request):
+    """Returns the task (a full pk, e.g. "tasks <pk>") the query gives as the
+    context for filling out templates, if any, along with a copy of the
+    request without that filter (since rows don't have a Task column to
+    filter on)"""
+    task = None
+    stripped = jql_pb2.ListRowsRequest()
+    stripped.CopyFrom(request)
+    for condition in stripped.conditions:
+        kept = []
+        for f in condition.requires:
+            if f.column == TASK_COLUMN and f.WhichOneof(
+                    'match') == 'equal_match':
+                task = f.equal_match.value
+            else:
+                kept.append(f)
+        del condition.requires[:]
+        condition.requires.extend(kept)
+    return task, stripped
+
+
+def _task_dimensions(client, dimensions):
+    """Returns the dimensions whose schemas have a value set of tasks"""
+    schema_full_pks = [
+        client_utils.strip_foreign(ref) for ref in dimensions
+        if ref and client_utils.is_foreign(ref)
+    ]
+    schema_fields, _ = client_utils.get_fields_for_items(client,
+                                                         "",
+                                                         schema_full_pks,
+                                                         fields=['ValueSet'])
+    return [
+        client_utils.foreign_pk(*client_utils.parse_full_pk(full_pk))
+        for full_pk, fields in schema_fields.items()
+        if any(
+            client_utils.is_foreign(value_set) and client_utils.parse_foreign(
+                value_set)[0] == schema.Tables.Tasks
+            for value_set in fields['ValueSet'])
+    ]
 
 
 def _interpolation_key(dimension):

@@ -5,6 +5,7 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/ulmenhaus/env/img/jql/cli"
 	"github.com/ulmenhaus/env/img/runner/ui"
+	"github.com/ulmenhaus/env/lib/go/fds"
 )
 
 func main() {
@@ -38,6 +39,8 @@ func runExecute() error {
 	if err != nil {
 		return err
 	}
+	// keep programs the tool runs from inheriting its terminal
+	fds.CloseOnExecAll()
 	closed := false
 	closeGui := func() {
 		if !closed {

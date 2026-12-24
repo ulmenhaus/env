@@ -6,7 +6,6 @@ import (
 	"os"
 	"os/exec"
 	"strings"
-	"syscall"
 
 	"github.com/ulmenhaus/env/img/jql/api"
 	"github.com/ulmenhaus/env/lib/go/timedb"
@@ -198,23 +197,34 @@ func singleCommand(content string, t *task) (string, bool) {
 	return command, true
 }
 
-// openTemplate replaces the runner with jql showing the template (a full pk,
-// e.g. "nouns Foo") in vt.templates
-func (mv *MainView) openTemplate(templatePK string) error {
-	request := &jqlpb.ListRowsRequest{
-		Table: templatesTable,
-		Conditions: []*jqlpb.Condition{
-			{
-				Requires: []*jqlpb.Filter{
-					{
-						Column: "-> Item",
-						Match:  &jqlpb.Filter_EqualMatch{EqualMatch: &jqlpb.EqualMatch{Value: templatePK}},
-					},
-				},
-			},
+// templateRequest is the query for vt.templates showing the template (a full
+// pk, e.g. "nouns Foo") filled out for the task the runner was opened for (if
+// any), which vt.templates uses to populate the template's task dimensions
+func (mv *MainView) templateRequest(templatePK string) *jqlpb.ListRowsRequest {
+	filters := []*jqlpb.Filter{
+		{
+			Column: "-> Item",
+			Match:  &jqlpb.Filter_EqualMatch{EqualMatch: &jqlpb.EqualMatch{Value: templatePK}},
 		},
 	}
-	encoded, err := proto.Marshal(request)
+	if mv.taskPK != "" {
+		filters = append(filters, &jqlpb.Filter{
+			Column: "-> Task",
+			Match:  &jqlpb.Filter_EqualMatch{EqualMatch: &jqlpb.EqualMatch{Value: timedb.TableTasks + " " + mv.taskPK}},
+		})
+	}
+	return &jqlpb.ListRowsRequest{
+		Table:      templatesTable,
+		Conditions: []*jqlpb.Condition{{Requires: filters}},
+	}
+}
+
+// openTemplate runs jql showing the template (a full pk, e.g. "nouns Foo") in
+// vt.templates in the runner's terminal and waits for it to exit. It's run as
+// a child process rather than replacing the runner (with exec) since the
+// latter left the tmux pop-up hanging after jql exited.
+func (mv *MainView) openTemplate(templatePK string) error {
+	encoded, err := proto.Marshal(mv.templateRequest(templatePK))
 	if err != nil {
 		return err
 	}
@@ -224,7 +234,11 @@ func (mv *MainView) openTemplate(templatePK string) error {
 		// tmux pop-ups don't necessarily share our PATH
 		jql = "/usr/local/bin/jql"
 	}
-	args := append([]string{jql}, mv.clientArgs...)
-	args = append(args, "--query", base64.StdEncoding.EncodeToString(encoded))
-	return syscall.Exec(jql, args, os.Environ())
+	args := append([]string{}, mv.clientArgs...)
+	// jql is only open for filling out the template so Escape should just
+	// close it (and the pop-up) rather than switch to another tool
+	args = append(args, "--quit-on-escape", "--query", base64.StdEncoding.EncodeToString(encoded))
+	cmd := exec.Command(jql, args...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	return cmd.Run()
 }

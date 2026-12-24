@@ -80,6 +80,10 @@ type JQLConfig struct {
 	// reading it from a _schemata table. The resulting database is read-only.
 	ImplicitSchema bool
 
+	// QuitOnEscape makes Escape quit rather than switching to the previous
+	// tool, e.g. for a jql opened in a pop-up for a single purpose
+	QuitOnEscape bool
+
 	filters []string
 }
 
@@ -152,6 +156,7 @@ func (c *JQLConfig) Register(f *flag.FlagSet) {
 	f.StringVarP(&c.GroupBySelected, "group-by-selected", "", "", "Initially selected group value (requires --group-by)")
 	f.BoolVarP(&c.VerticalGrouping, "vertical-grouping", "", false, "Display the last grouping vertically in a side-bar")
 	f.BoolVarP(&c.ImplicitSchema, "implicit-schema", "", false, "Infer the schema of a plain JSON file (a list of objects or a map from type to list of objects). Standalone mode only; the database is read-only")
+	f.BoolVarP(&c.QuitOnEscape, "quit-on-escape", "", false, "Quit on Escape rather than switching to the previous tool (e.g. when run in a pop-up)")
 	f.StringVarP(&c.TLSCert, "tls-cert", "", "", "Path to TLS certificate file")
 	f.StringVarP(&c.TLSKey, "tls-key", "", "", "Path to TLS key file")
 	f.StringVarP(&c.TLSCA, "tls-ca", "", "", "Path to TLS CA certificate file")

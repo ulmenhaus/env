@@ -5,6 +5,7 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/ulmenhaus/env/img/feed/app"
 	"github.com/ulmenhaus/env/img/jql/cli"
+	"github.com/ulmenhaus/env/lib/go/fds"
 )
 
 func main() {
@@ -30,6 +31,8 @@ func runFeed() error {
 	if err != nil {
 		return err
 	}
+	// keep programs the tool runs from inheriting its terminal
+	fds.CloseOnExecAll()
 	defer g.Close()
 	dbms, err := cfg.InitDBMS()
 	if err != nil {

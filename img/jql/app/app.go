@@ -141,6 +141,9 @@ func (t *Tool) Bind(g *gocui.Gui) error {
 	if err := g.SetKeybinding("", gocui.KeyTab, gocui.ModNone, cycler("JQL_FORWARD_TOOL", "feed")); err != nil {
 		return err
 	}
+	if t.cfg.QuitOnEscape {
+		return g.SetKeybinding("", gocui.KeyEsc, gocui.ModNone, quit)
+	}
 	return g.SetKeybinding("", gocui.KeyEsc, gocui.ModNone, cycler("JQL_REVERSE_TOOL", "execute"))
 }
 

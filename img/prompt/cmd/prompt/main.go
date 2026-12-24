@@ -7,6 +7,7 @@ import (
 	"os"
 
 	"github.com/jroimartin/gocui"
+	"github.com/ulmenhaus/env/lib/go/fds"
 )
 
 type MainView struct {
@@ -77,6 +78,8 @@ func main() {
 	if err != nil {
 		panic(err)
 	}
+	// keep programs the tool runs from inheriting its terminal
+	fds.CloseOnExecAll()
 
 	// TODO decent amount of common set-up logic here to maybe break into a common subroutine
 	defer g.Close()
