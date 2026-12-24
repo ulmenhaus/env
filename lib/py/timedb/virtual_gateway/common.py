@@ -259,6 +259,17 @@ def list_rows(
     )
 
 
+def reject_new_rows(table_name, request):
+    """Raises an error for a write that isn't an update of an existing row.
+    Tables whose pks encode the assertions of the row they list use this
+    since a write to any other pk (e.g. jql duplicating a row, which writes
+    the row's values to its pk plus a suffix) would decode to the
+    assertions of the original row and rewrite them."""
+    if not request.update_only:
+        raise NotImplementedError(
+            f"{table_name} does not support creating or duplicating rows")
+
+
 def return_row(table_name, row):
     fields = sorted(set(row.keys()) - {"-> Item"}) or ["None"]
     return jql_pb2.GetRowResponse(

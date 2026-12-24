@@ -227,6 +227,7 @@ class RelativesBackend(jql_pb2_grpc.JQLServicer):
             # This pk was provided by the user to add a column to the UI
             self.extra_columns.add(request.pk)
             return jql_pb2.WriteRowResponse()
+        common.reject_new_rows('vt.relatives', request)
         pk, pk_map = client_utils.decode_pk(request.pk)
         relative_utils.update_attrs(self.client, pk, pk_map, request.fields)
         return jql_pb2.WriteRowResponse()

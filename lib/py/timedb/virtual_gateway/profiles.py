@@ -71,6 +71,7 @@ class ProfilesBackend(jql_pb2_grpc.JQLServicer):
         return common.return_row('vt.profiles', mapping)
 
     def WriteRow(self, request, context):
+        common.reject_new_rows('vt.profiles', request)
         row_id, pk_map = client_utils.decode_pk(request.pk)
         target, _ = _decode_row_id(row_id)
         relative_utils.update_attrs(self.client, target, pk_map,

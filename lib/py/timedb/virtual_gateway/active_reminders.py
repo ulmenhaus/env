@@ -302,6 +302,7 @@ class ActiveRemindersBackend(jql_pb2_grpc.JQLServicer):
         return jql_pb2.IncrementEntryResponse()
 
     def WriteRow(self, request, context):
+        common.reject_new_rows('vt.active_reminders', request)
         arg0, pk_map = client_utils.decode_pk(request.pk)
         if arg0.startswith("divider "):
             for field in request.fields:

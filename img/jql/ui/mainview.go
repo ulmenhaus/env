@@ -101,11 +101,33 @@ type MainView struct {
 	// in the reverse order in which they were applied.
 	appliedActions []queryAction
 
+	// imposedGroupings records the fields of groupings the server applied
+	// for imposedGroupingsTable without them being requested (e.g. a
+	// virtual table that always groups by a field). They're adopted into
+	// mv.request so they can be cycled, but 'q' doesn't try to remove them
+	// since the server would just re-apply them.
+	imposedGroupings      map[string]bool
+	imposedGroupingsTable string
+
 	// verticalGrouping indicates that the last grouping is pivoted into
 	// a side-bar to the left of the table rather than shown horizontally
 	// above it. In this mode L/H cycle the last horizontal grouping and
 	// J/K cycle the vertical one (instead of re-ordering rows).
 	verticalGrouping bool
+
+	// currentView is the view (query plus the UI state that goes along
+	// with it) most recently displayed and viewHistory is a stack of the
+	// views displayed before it so that '`' can go back to the previous
+	// view like a browser's back button.
+	currentView *viewState
+	viewHistory []viewState
+	// prefetching indicates that queries are only being made to get a
+	// table's columns before the real query, so they aren't views to
+	// record in the history. leavingCursorPK holds the cursor position of
+	// the view being left until the real query records it.
+	prefetching       bool
+	haveLeavingCursor bool
+	leavingCursorPK   string
 
 	// showGroupingColumns indicates that columns which are part of the
 	// current query's groupings should still be shown in the table. By
@@ -148,6 +170,15 @@ func (mv *MainView) loadTable(t string) error {
 	mv.appliedActions = nil
 	mv.verticalGrouping = false
 	return mv.updateTableViewContents(true)
+}
+
+// prefetchTable loads the named table, like loadTable, only so that the
+// caller can use its columns to build the real query. The pre-fetched
+// view isn't recorded in the view history.
+func (mv *MainView) prefetchTable(t string) error {
+	mv.prefetching = true
+	defer func() { mv.prefetching = false }()
+	return mv.loadTable(t)
 }
 
 func (mv *MainView) filteredSelectOptions(g *gocui.Gui) []string {
@@ -589,23 +620,10 @@ func (mv *MainView) Edit(v *gocui.View, key gocui.Key, ch rune, mod gocui.Modifi
 		mv.appliedActions = append(mv.appliedActions, queryActionFilter)
 		err = mv.updateTableViewContents(true)
 	case 'q':
-		if len(mv.appliedActions) > 0 {
-			last := mv.appliedActions[len(mv.appliedActions)-1]
-			mv.appliedActions = mv.appliedActions[:len(mv.appliedActions)-1]
-			switch last {
-			case queryActionGrouping:
-				if len(mv.request.GroupBy.Groupings) > 0 {
-					mv.request.GroupBy.Groupings = mv.request.GroupBy.Groupings[:len(mv.request.GroupBy.Groupings)-1]
-				}
-				// the pivoted grouping was the one just removed
-				mv.verticalGrouping = false
-			case queryActionFilter:
-				if len(mv.request.Conditions[0].Requires) > 0 {
-					mv.request.Conditions[0].Requires = mv.request.Conditions[0].Requires[:len(mv.request.Conditions[0].Requires)-1]
-				}
-			}
-		}
+		mv.unapplyLastQueryAction()
 		err = mv.updateTableViewContents(true)
+	case '`':
+		err = mv.goBack()
 	case 'Q':
 		mv.request.Conditions = []*jqlpb.Condition{{}}
 		mv.request.GroupBy = &jqlpb.GroupBy{}
@@ -818,6 +836,10 @@ func (mv *MainView) updateTableViewContents(resetCursorRow bool) error {
 		return err
 	}
 	mv.request.Table = response.Table
+	leavingCursorPK := mv.cursorPK()
+	if mv.haveLeavingCursor {
+		leavingCursorPK = mv.leavingCursorPK
+	}
 	selectedCol := mv.selectColumn(mv.response, response)
 	selectedRow := 0
 	if !resetCursorRow && mv.TableView != nil {
@@ -825,6 +847,13 @@ func (mv *MainView) updateTableViewContents(resetCursorRow bool) error {
 	}
 	mv.response = response
 	mv.syncGroupingSelections()
+	if mv.prefetching {
+		mv.haveLeavingCursor = true
+		mv.leavingCursorPK = leavingCursorPK
+	} else {
+		mv.haveLeavingCursor = false
+		mv.recordView(leavingCursorPK)
+	}
 	if mv.selectedPK != "" {
 		pkIndex := api.GetPrimary(mv.response.Columns)
 		for i, row := range mv.response.Rows {
@@ -951,20 +980,10 @@ func (mv *MainView) promptExit(contents string, finish bool, err error) {
 				return
 			}
 			newPK := strings.Join(parts[1:], " ")
-			fields := map[string]string{}
-			for _, filter := range mv.request.Conditions[0].Requires {
-				col, formatted := api.Example(mv.response.Columns, filter)
-				if col == -1 {
-					// TODO should unapply all filters here
-					continue
-				}
-				fields[mv.response.Columns[col].Name] = formatted
-			}
-
 			_, err = mv.dbms.WriteRow(ctx, &jqlpb.WriteRowRequest{
 				Table:  mv.request.Table,
 				Pk:     newPK,
-				Fields: fields,
+				Fields: newEntryFields(&mv.request, mv.response.Columns),
 			})
 			if err != nil {
 				return
@@ -1020,7 +1039,7 @@ loop:
 			return fmt.Errorf("no foreign key found in entry")
 		}
 	}
-	err := mv.loadTable(table)
+	err := mv.prefetchTable(table)
 	if err != nil {
 		return err
 	}
@@ -1492,7 +1511,7 @@ func (mv *MainView) runMacro(ch rune, description string) error {
 	tableSwitch := mv.request.Table != output.CurrentView.Table
 	request := mv.request
 	verticalGrouping := mv.verticalGrouping
-	err = mv.loadTable(output.CurrentView.Table)
+	err = mv.prefetchTable(output.CurrentView.Table)
 	if err != nil {
 		return fmt.Errorf("Could not load table after macro: %s", err)
 	}
@@ -1643,6 +1662,94 @@ func (mv *MainView) AddFilters(filters []cli.Filter) error {
 
 // removeQueryActions returns actions with every entry matching kind
 // removed, preserving relative order of the rest.
+// newEntryFields returns the fields to populate on a new entry so that it
+// falls within the current view: an example value for each filter and the
+// selected value of each grouping (which is in effect an equality filter).
+// Filters take precedence over groupings on the same field. This also lets
+// backends of virtual tables know which grouping a new entry was created in.
+func newEntryFields(request *jqlpb.ListRowsRequest, columns []*jqlpb.Column) map[string]string {
+	fields := map[string]string{}
+	if len(request.Conditions) > 0 {
+		for _, filter := range request.Conditions[0].Requires {
+			col, formatted := api.Example(columns, filter)
+			if col == -1 {
+				// TODO should unapply all filters here
+				continue
+			}
+			fields[columns[col].Name] = formatted
+		}
+	}
+	if request.GroupBy != nil {
+		for _, grouping := range request.GroupBy.Groupings {
+			if grouping.Selected == "" || api.IndexOfField(columns, grouping.Field) == -1 {
+				continue
+			}
+			if _, ok := fields[grouping.Field]; !ok {
+				fields[grouping.Field] = grouping.Selected
+			}
+		}
+	}
+	return fields
+}
+
+// unapplyLastQueryAction removes the most recently applied filter or
+// grouping. When the order in which they were applied isn't known (e.g. the
+// query was loaded from a macro or the groupings were imposed by the server)
+// groupings are removed in reverse order first and then filters in reverse
+// order. Groupings the server imposes are skipped since it would just
+// re-apply them.
+func (mv *MainView) unapplyLastQueryAction() {
+	if mv.request.GroupBy == nil {
+		mv.request.GroupBy = &jqlpb.GroupBy{}
+	}
+	if len(mv.request.Conditions) == 0 {
+		mv.request.Conditions = []*jqlpb.Condition{{}}
+	}
+	if len(mv.appliedActions) > 0 {
+		last := mv.appliedActions[len(mv.appliedActions)-1]
+		mv.appliedActions = mv.appliedActions[:len(mv.appliedActions)-1]
+		switch last {
+		case queryActionGrouping:
+			mv.removeLastRemovableGrouping()
+		case queryActionFilter:
+			mv.removeLastFilter()
+		}
+		return
+	}
+	if !mv.removeLastRemovableGrouping() {
+		mv.removeLastFilter()
+	}
+}
+
+// removeLastRemovableGrouping removes the last grouping in mv.request that
+// wasn't imposed by the server, returning whether there was one to remove
+func (mv *MainView) removeLastRemovableGrouping() bool {
+	groupings := mv.request.GroupBy.Groupings
+	for i := len(groupings) - 1; i >= 0; i-- {
+		if mv.imposedGroupings[groupings[i].Field] {
+			continue
+		}
+		if i == len(groupings)-1 {
+			// the pivoted grouping is the last one so it was just removed
+			mv.verticalGrouping = false
+		}
+		mv.request.GroupBy.Groupings = append(groupings[:i:i], groupings[i+1:]...)
+		return true
+	}
+	return false
+}
+
+// removeLastFilter removes the last filter in mv.request, returning whether
+// there was one to remove
+func (mv *MainView) removeLastFilter() bool {
+	requires := mv.request.Conditions[0].Requires
+	if len(requires) == 0 {
+		return false
+	}
+	mv.request.Conditions[0].Requires = requires[:len(requires)-1]
+	return true
+}
+
 func removeQueryActions(actions []queryAction, kind queryAction) []queryAction {
 	filtered := make([]queryAction, 0, len(actions))
 	for _, a := range actions {
@@ -1657,18 +1764,35 @@ func removeQueryActions(actions []queryAction, kind queryAction) []queryAction {
 // the selections the server actually applied in mv.response (e.g. when the
 // server falls back to a different value because the requested one had no
 // matching rows), so subsequent requests keep using the corrected value.
+// Groupings the server applied without them being requested (e.g. a virtual
+// table that always groups by a field) are adopted into the request in the
+// order the server returned them so that they can be cycled like any other.
 func (mv *MainView) syncGroupingSelections() {
-	if mv.request.GroupBy == nil {
+	if mv.imposedGroupingsTable != mv.request.Table {
+		mv.imposedGroupings = map[string]bool{}
+		mv.imposedGroupingsTable = mv.request.Table
+	}
+	if len(mv.response.Groupings) == 0 {
 		return
 	}
-	for _, respGrouping := range mv.response.Groupings {
-		for _, reqGrouping := range mv.request.GroupBy.Groupings {
-			if reqGrouping.Field == respGrouping.Field {
-				reqGrouping.Selected = respGrouping.Selected
-				break
-			}
-		}
+	if mv.request.GroupBy == nil {
+		mv.request.GroupBy = &jqlpb.GroupBy{}
 	}
+	requested := map[string]*jqlpb.RequestedGrouping{}
+	for _, reqGrouping := range mv.request.GroupBy.Groupings {
+		requested[reqGrouping.Field] = reqGrouping
+	}
+	synced := make([]*jqlpb.RequestedGrouping, 0, len(mv.response.Groupings))
+	for _, respGrouping := range mv.response.Groupings {
+		reqGrouping, ok := requested[respGrouping.Field]
+		if !ok {
+			reqGrouping = &jqlpb.RequestedGrouping{Field: respGrouping.Field}
+			mv.imposedGroupings[respGrouping.Field] = true
+		}
+		reqGrouping.Selected = respGrouping.Selected
+		synced = append(synced, reqGrouping)
+	}
+	mv.request.GroupBy.Groupings = synced
 }
 
 // splitGroupings returns the groupings to display horizontally above the

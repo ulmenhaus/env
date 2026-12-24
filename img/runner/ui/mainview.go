@@ -38,6 +38,13 @@ type Resource struct {
 	Meta        string
 	Params      map[string]string
 	ShortDesc   string
+	// Kind distinguishes procedures from templates in the
+	// procedures/templates tab
+	Kind string
+	// Verb is the action a procedure is for
+	Verb string
+	// TemplatePK is the full pk of a template
+	TemplatePK string
 }
 
 const (
@@ -68,6 +75,18 @@ type MainView struct {
 	dbms      api.JQL_DBMS
 	jqlBinDir string
 	taskPK    string
+	// clientArgs are the flags for jql to connect to the same database as
+	// the runner (used for opening templates)
+	clientArgs []string
+	initQuery  string
+	// task is the task the runner was opened for (if any) and templates are
+	// the templates matching it, listed along with procedures
+	task      *task
+	templates []Resource
+
+	// PostAction, when set, is run after the UI is closed (e.g. running a
+	// command in the terminal the runner was using)
+	PostAction func() error
 
 	Mode   MainViewMode
 	TypeIX int
@@ -83,7 +102,7 @@ type MainView struct {
 }
 
 // NewMainView returns a MainView initialized with a given Table
-func NewMainView(g *gocui.Gui, dbms api.JQL_DBMS, jqlBinDir, initResource, initQuery, initType, initTaskPK string) (*MainView, error) {
+func NewMainView(g *gocui.Gui, dbms api.JQL_DBMS, jqlBinDir string, clientArgs []string, initResource, initQuery, initType, initTaskPK string) (*MainView, error) {
 	rootTopic := timedb.RootTopic
 	recursive := true
 	if initResource != "" {
@@ -106,6 +125,15 @@ func NewMainView(g *gocui.Gui, dbms api.JQL_DBMS, jqlBinDir, initResource, initQ
 		jqlBinDir: jqlBinDir,
 		resourceQ: initQuery,
 		taskPK:    initTaskPK,
+
+		clientArgs: clientArgs,
+		initQuery:  initQuery,
+	}
+	if err := mv.loadTask(); err != nil {
+		return nil, err
+	}
+	if err := mv.gatherTemplates(); err != nil {
+		return nil, err
 	}
 	return mv, mv.refreshResources()
 }
@@ -256,8 +284,12 @@ func (mv *MainView) listResourcesLayout(g *gocui.Gui) error {
 			view.FgColor = gocui.ColorWhite
 		}
 		view.Clear()
-		spaces := (width - len(t)) / 2
-		view.Write([]byte(strings.Repeat(" ", spaces) + string(t)))
+		label := resourceTypeLabel(t)
+		spaces := (width - len(label)) / 2
+		if spaces < 0 {
+			spaces = 0
+		}
+		view.Write([]byte(strings.Repeat(" ", spaces) + label))
 	}
 
 	topic, err := g.SetView(timedb.TopicView, 0, 0, maxX-1, 2)
@@ -614,8 +646,15 @@ func (mv *MainView) gatherResources() error {
 				Meta:        content,
 				Params:      params,
 				ShortDesc:   strings.Join(shortDescComponents, " "),
+				Kind:        KindProcedure,
+				Verb:        verb,
 			})
 		}
+	}
+	if recType == ResourceTypeProcedures {
+		// Templates are for the task the runner was opened for rather than
+		// the topic or query
+		mv.resources = append(mv.resources, mv.templates...)
 	}
 	sort.Slice(mv.resources, func(i, j int) bool {
 		return mv.resources[i].Description < mv.resources[j].Description
@@ -724,16 +763,18 @@ func (mv *MainView) selectResource(g *gocui.Gui, v *gocui.View) error {
 		return nil
 	}
 	if recType == ResourceTypeProcedures {
-		// XXX hard-coding the tmux and runproc path is not portable
-		cmd := exec.Command("/usr/local/bin/tmux", "split-window", "-fb", "-l", "15", "-e", "TERM=xterm-256color", "--", "/usr/local/bin/runproc", resource.Description, resource.Meta)
-		err := cmd.Run()
-		if err != nil {
-			return err
-		}
-		os.Exit(0)
-		return nil
+		mv.PostAction = mv.runAction(resource)
+		return gocui.ErrQuit
 	}
 	return nil
+}
+
+// resourceTypeLabel is how a type of resource is shown in the tabs
+func resourceTypeLabel(t ResourceType) string {
+	if t == ResourceTypeProcedures {
+		return "procedures/templates"
+	}
+	return string(t)
 }
 
 func (mv *MainView) selectFilter(g *gocui.Gui, v *gocui.View) error {
@@ -830,6 +871,9 @@ func (mv *MainView) copyAllProcedures(g *gocui.Gui, v *gocui.View) error {
 	}
 	content := ""
 	for _, resource := range mv.resources {
+		if resource.Kind == KindTemplate {
+			continue
+		}
 		content += "### " + resource.ShortDesc + "\n\n"
 		steps := strings.Split(resource.Meta, "\n- ")
 		for _, step := range steps {
@@ -862,6 +906,9 @@ func (mv *MainView) checkifySelectedProcedure(g *gocui.Gui, v *gocui.View) error
 		return nil
 	}
 	resource := mv.resources[ix]
+	if resource.Kind == KindTemplate {
+		return nil
+	}
 	for _, step := range procedure.ParseSteps(resource.Meta) {
 		_, err := mv.dbms.WriteRow(ctx, &jqlpb.WriteRowRequest{
 			Table:      timedb.TableAssertions,

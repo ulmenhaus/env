@@ -38,16 +38,28 @@ func runExecute() error {
 	if err != nil {
 		return err
 	}
+	closed := false
+	closeGui := func() {
+		if !closed {
+			g.Close()
+			closed = true
+		}
+	}
+	defer closeGui()
 
 	dbms, err := cfg.InitDBMS()
 	if err != nil {
 		return err
 	}
 	// TODO decent amount of common set-up logic here to maybe break into a common subroutine
-	defer g.Close()
-	mv, err := ui.NewMainView(g, dbms, jqlBinDir, initResource, initQuery, initType, initTaskPK)
+	mv, err := ui.NewMainView(g, dbms, jqlBinDir, clientArgs(cfg), initResource, initQuery, initType, initTaskPK)
 	if err != nil {
 		return err
+	}
+	// If there's only one procedure or template for the task just run it
+	if action := mv.AutoRun(); action != nil {
+		closeGui()
+		return action()
 	}
 	g.InputEsc = true
 
@@ -65,7 +77,27 @@ func runExecute() error {
 	if err := g.MainLoop(); err != nil && err != gocui.ErrQuit {
 		return err
 	}
+	if mv.PostAction != nil {
+		closeGui()
+		return mv.PostAction()
+	}
 	return nil
+}
+
+// clientArgs returns the flags for jql to connect to the same database as the
+// runner
+func clientArgs(cfg *cli.JQLConfig) []string {
+	args := []string{"--mode", cfg.Mode}
+	if cfg.Addr != "" {
+		args = append(args, "--addr", cfg.Addr)
+	}
+	if cfg.Path != "" {
+		args = append(args, "--path", cfg.Path)
+	}
+	if cfg.TLSCert != "" {
+		args = append(args, "--tls-cert", cfg.TLSCert, "--tls-key", cfg.TLSKey, "--tls-ca", cfg.TLSCA)
+	}
+	return args
 }
 
 func quit(g *gocui.Gui, v *gocui.View) error {

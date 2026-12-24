@@ -159,6 +159,7 @@ class IdeasBackend(jql_pb2_grpc.JQLServicer):
             raise ValueError("Unknown column", request.column)
 
     def WriteRow(self, request, context):
+        common.reject_new_rows('vt.ideas', request)
         noun_pk, pk_map = client_utils.decode_pk(request.pk)
         for field, value in request.fields.items():
             if field in pk_map:
