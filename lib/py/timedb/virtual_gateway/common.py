@@ -232,9 +232,24 @@ def list_rows(
     client=None,
     hide_grouping_fields=False,
     display_overrides=None,
+    field_order=None,
+    default_order_by=None,
 ):
+    """Builds a ListRowsResponse for a virtual table from rows, a dict of pk
+    to a mapping of field to attrs.
+
+    By default columns are sorted by name. Callers that want a specific
+    column order give field_order: those fields come first, in that order,
+    followed by any others sorted by name. Callers may also give
+    default_order_by, the field to sort rows by when the request doesn't
+    specify one (otherwise rows are sorted by _pk)."""
     values = values if values else {}
     type_of = {k: jql_pb2.EntryType.ENUM for k in values}
+    if default_order_by and not request.order_by:
+        defaulted = jql_pb2.ListRowsRequest()
+        defaulted.CopyFrom(request)
+        defaulted.order_by = default_order_by
+        request = defaulted
     filtered = apply_request_parameters(rows.values(), request)
     grouped, groupings = apply_grouping(filtered, request)
     max_lens = gather_max_lens(grouped, [])
@@ -244,7 +259,9 @@ def list_rows(
             for grouping in groupings:
                 if grouping.field in row:
                     del row[grouping.field]
-    fields = sorted(set().union(*(final)) - {"-> Item"}) or ["None"]
+    present = set().union(*(final)) - {"-> Item"}
+    ordered = [f for f in (field_order or []) if f in present]
+    fields = ordered + sorted(present - set(ordered)) or ["None"]
     return jql_pb2.ListRowsResponse(
         table=table_name,
         columns=_fields_to_columns(fields,

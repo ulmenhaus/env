@@ -1,0 +1,614 @@
+#! /usr/local/bin/python3
+"""
+Interactively fill out a markdown form (see the markdown_form library for
+the format) one page at a time.
+
+usage: edit-markdown-form FILE
+
+Keys:
+    h / l     previous / next page
+    j / k     next / previous question
+    a         edit the highlighted question's answer (Esc to finish)
+    i / I     cycle the highlighted question's indicator (its rating,
+              checkbox or traffic light) forwards / backwards
+    + / -     raise / lower the percentage the highlighted question's
+              percentage change is to by 5pp
+    e         edit the whole form in vim
+    Esc       write the form back to FILE and exit
+    Ctrl-C    exit without writing
+
+Exits 0 once the form is written back to FILE and 1 if it exits without
+writing it (e.g. if FILE is left in a state that isn't a valid form).
+"""
+
+import curses
+import os
+import subprocess
+import sys
+
+import markdown_form
+
+ESC = "\x1b"
+VIM = "vim"
+PROGRESS_FILLED = "█"
+PROGRESS_EMPTY = "░"
+ANSWER_INDENT = 4
+# How many percentage points +/- moves a percentage change by
+PERCENT_STEP = 5
+QUESTION_INDENT = 2
+# Columns kept clear on the right for the scroll indicators
+SCROLL_MARGIN = 3
+
+# Color pairs
+ACCENT = 1
+ERROR = 2
+TRAFFIC_RED = 3
+TRAFFIC_YELLOW = 4
+TRAFFIC_GREEN = 5
+CHECKBOX_OFF = 6
+CHECKBOX_ON = 7
+# The (foreground, background) of each pair, None being the default
+PAIR_COLORS = {
+    ACCENT: (curses.COLOR_YELLOW, None),
+    ERROR: (curses.COLOR_RED, None),
+    TRAFFIC_RED: (curses.COLOR_RED, None),
+    TRAFFIC_YELLOW: (curses.COLOR_YELLOW, None),
+    TRAFFIC_GREEN: (curses.COLOR_GREEN, None),
+    CHECKBOX_OFF: (curses.COLOR_WHITE, curses.COLOR_RED),
+    CHECKBOX_ON: (curses.COLOR_WHITE, curses.COLOR_GREEN),
+}
+# Checkboxes and traffic lights are stored as emoji, which are double width
+# in a terminal, so they're displayed as single colored cells instead: a
+# check or cross on a green or red square for checkboxes and a colored
+# bullet for traffic lights. On terminals without colors they fall back to
+# the text in the second tuple.
+CHECKBOX_DISPLAY = (("✗", "[ ]"), ("✓", "[x]"))
+CHECKBOX_PAIRS = (CHECKBOX_OFF, CHECKBOX_ON)
+TRAFFIC_LIGHT_DISPLAY = (("●", "R"), ("●", "Y"), ("●", "G"))
+TRAFFIC_LIGHT_PAIRS = (TRAFFIC_RED, TRAFFIC_YELLOW, TRAFFIC_GREEN)
+# The attrs of each pair, which stay plain if the terminal has no colors
+COLORS = {pair: 0 for pair in PAIR_COLORS}
+
+
+def wrap_segments(line, width):
+    """Word-wraps line into segments no wider than width. Returns the
+    (start, end) offsets of each segment, there being at least one even
+    for an empty line. A space a segment breaks on ends that segment."""
+    width = max(width, 1)
+    segments = []
+    start = 0
+    while len(line) - start > width:
+        space = line.rfind(" ", start, start + width)
+        end = space + 1 if space >= start else start + width
+        segments.append((start, end))
+        start = end
+    segments.append((start, len(line)))
+    return segments
+
+
+def segment_of(segments, col):
+    """Returns the index of the segment holding the cursor at col"""
+    for i, (start, end) in enumerate(segments):
+        if start <= col < end:
+            return i
+    return len(segments) - 1
+
+
+class TextBuffer(object):
+    """A multi-line text buffer with a cursor"""
+
+    def __init__(self, text):
+        self.lines = text.split("\n")
+        self.row = len(self.lines) - 1
+        self.col = len(self.lines[-1])
+
+    def text(self):
+        return "\n".join(self.lines)
+
+    def insert(self, s):
+        line = self.lines[self.row]
+        self.lines[self.row] = line[:self.col] + s + line[self.col:]
+        self.col += len(s)
+
+    def newline(self):
+        line = self.lines[self.row]
+        self.lines[self.row:self.row + 1] = [line[:self.col], line[self.col:]]
+        self.row += 1
+        self.col = 0
+
+    def backspace(self):
+        if self.col > 0:
+            line = self.lines[self.row]
+            self.lines[self.row] = line[:self.col - 1] + line[self.col:]
+            self.col -= 1
+        elif self.row > 0:
+            self.col = len(self.lines[self.row - 1])
+            self.lines[self.row - 1] += self.lines.pop(self.row)
+            self.row -= 1
+
+    def delete(self):
+        line = self.lines[self.row]
+        if self.col < len(line):
+            self.lines[self.row] = line[:self.col] + line[self.col + 1:]
+        elif self.row < len(self.lines) - 1:
+            self.lines[self.row] += self.lines.pop(self.row + 1)
+
+    def left(self):
+        if self.col > 0:
+            self.col -= 1
+        elif self.row > 0:
+            self.row -= 1
+            self.col = len(self.lines[self.row])
+
+    def right(self):
+        if self.col < len(self.lines[self.row]):
+            self.col += 1
+        elif self.row < len(self.lines) - 1:
+            self.row += 1
+            self.col = 0
+
+    def home(self):
+        self.col = 0
+
+    def end(self):
+        self.col = len(self.lines[self.row])
+
+    def vertical(self, delta, width):
+        """Moves the cursor delta display rows when wrapped to width,
+        keeping its horizontal position where possible"""
+        segments = wrap_segments(self.lines[self.row], width)
+        index = segment_of(segments, self.col)
+        x = self.col - segments[index][0]
+        row, index = self.row, index + delta
+        if index < 0:
+            if row == 0:
+                self.col = 0
+                return
+            row -= 1
+            index = len(wrap_segments(self.lines[row], width)) - 1
+        elif index >= len(segments):
+            if row == len(self.lines) - 1:
+                self.col = len(self.lines[row])
+                return
+            row += 1
+            index = 0
+        segments = wrap_segments(self.lines[row], width)
+        start, end = segments[index]
+        last = index == len(segments) - 1
+        # A cursor at the end of a non-final segment would display on the
+        # next one, so stop just before it
+        self.row = row
+        self.col = min(start + x, end if last else max(end - 1, start))
+
+
+class Editor(object):
+
+    def __init__(self, path, text):
+        self.path = path
+        self.pages = []
+        self.page = 0
+        # The highlighted question of each page
+        self.selected = {}
+        self.buffer = None
+        self.scroll = 0
+        self.message = ""
+        self.message_is_error = False
+        # Set when the file holds text (from vim) that isn't a valid form,
+        # in which case self.pages holds the last valid form if any
+        self.broken = False
+        self.confirm_exit = False
+        try:
+            self.pages = markdown_form.parse(text)
+        except markdown_form.ParseError as e:
+            self.broken = True
+            self.notify(f"Invalid form ({e}): e to fix", True)
+
+    # --- state ---
+
+    def notify(self, message, error=False):
+        self.message = message
+        self.message_is_error = error
+
+    @property
+    def questions(self):
+        return self.pages[self.page].questions if self.pages else []
+
+    @property
+    def question(self):
+        return self.selected.get(self.page, 0)
+
+    def clamp(self):
+        self.page = min(self.page, max(len(self.pages) - 1, 0))
+        for page in list(self.selected):
+            if page >= len(self.pages):
+                del self.selected[page]
+            else:
+                self.selected[page] = min(
+                    self.selected[page],
+                    max(len(self.pages[page].questions) - 1, 0))
+
+    def write(self):
+        with open(self.path, "w") as f:
+            f.write(markdown_form.render(self.pages) + "\n")
+
+    # --- input ---
+
+    def handle(self, stdscr, key):
+        """Handles a key, returning the exit code once it's time to exit"""
+        if self.buffer is not None:
+            self.handle_append(stdscr, key)
+            return None
+        confirming, self.confirm_exit = self.confirm_exit, False
+        if key == ESC:
+            if not self.broken:
+                self.write()
+                return 0
+            if confirming:
+                return 1
+            self.confirm_exit = True
+            self.notify("Invalid form won't be saved: Esc to quit anyway, e to fix",
+                        True)
+            return None
+        self.notify("")
+        if key in ("h", curses.KEY_LEFT):
+            self.page = max(self.page - 1, 0)
+            self.scroll = 0
+        elif key in ("l", curses.KEY_RIGHT):
+            self.page = min(self.page + 1, max(len(self.pages) - 1, 0))
+            self.scroll = 0
+        elif key in ("j", curses.KEY_DOWN):
+            self.selected[self.page] = min(self.question + 1,
+                                           max(len(self.questions) - 1, 0))
+        elif key in ("k", curses.KEY_UP):
+            self.selected[self.page] = max(self.question - 1, 0)
+        elif key == "a":
+            if self.broken:
+                self.notify("Invalid form: e to fix", True)
+            elif not self.questions:
+                self.notify("There's no question on this page to answer",
+                            True)
+            else:
+                # Only the answer's text is edited: its indicators are
+                # changed with i/I and +/-
+                self.buffer = TextBuffer(self.questions[self.question].text)
+        elif key in ("i", "I"):
+            self.change_indicator(lambda i: i.cyclable,
+                                  lambda i: i.cycled(1 if key == "i" else -1),
+                                  "rating, checkbox or traffic light")
+        elif key in ("+", "=", "-"):
+            step = -PERCENT_STEP if key == "-" else PERCENT_STEP
+            self.change_indicator(
+                lambda i: i.kind == markdown_form.PERCENTAGE,
+                lambda i: i.adjusted(step), "percentage change")
+        elif key == "e":
+            self.edit_in_vim(stdscr)
+        return None
+
+    def change_indicator(self, applies, change, description):
+        """Changes the first of the highlighted question's indicators that
+        the change applies to"""
+        if self.broken:
+            self.notify("Invalid form: e to fix", True)
+            return
+        if not self.questions:
+            self.notify("There's no question on this page", True)
+            return
+        question = self.questions[self.question]
+        indicators, text = markdown_form.split_answer(question.answer)
+        for i, indicator in enumerate(indicators):
+            if applies(indicator):
+                indicators[i] = change(indicator)
+                question.answer = markdown_form.join_answer(indicators, text)
+                return
+        self.notify(f"This question has no {description}", True)
+
+    def handle_append(self, stdscr, key):
+        if key == ESC:
+            question = self.questions[self.question]
+            question.answer = markdown_form.normalize_answer(
+                markdown_form.join_answer(
+                    question.indicators,
+                    markdown_form.normalize_answer(self.buffer.text())))
+            self.buffer = None
+        elif key in ("\n", "\r", curses.KEY_ENTER):
+            self.buffer.newline()
+        elif key in (curses.KEY_BACKSPACE, "\x7f", "\b"):
+            self.buffer.backspace()
+        elif key == curses.KEY_DC:
+            self.buffer.delete()
+        elif key == curses.KEY_LEFT:
+            self.buffer.left()
+        elif key == curses.KEY_RIGHT:
+            self.buffer.right()
+        elif key in (curses.KEY_UP, curses.KEY_DOWN):
+            _, width = stdscr.getmaxyx()
+            _, _, text_width = self.answer_layout(
+                self.questions[self.question], width)
+            self.buffer.vertical(-1 if key == curses.KEY_UP else 1,
+                                 text_width)
+        elif key == curses.KEY_HOME:
+            self.buffer.home()
+        elif key == curses.KEY_END:
+            self.buffer.end()
+        elif key == "\t":
+            self.buffer.insert("    ")
+        elif isinstance(key, str) and key.isprintable():
+            self.buffer.insert(key)
+
+    def edit_in_vim(self, stdscr):
+        # When the file is broken it holds the text that was last being
+        # fixed, which shouldn't be overwritten with the last valid form
+        if not self.broken:
+            self.write()
+        curses.def_prog_mode()
+        curses.endwin()
+        try:
+            subprocess.call([VIM, self.path])
+        finally:
+            curses.reset_prog_mode()
+            stdscr.refresh()
+        with open(self.path) as f:
+            text = f.read()
+        try:
+            self.pages = markdown_form.parse(text)
+        except markdown_form.ParseError as e:
+            self.broken = True
+            self.notify(f"Invalid form ({e}): e to fix", True)
+            return
+        self.broken = False
+        self.notify("")
+        self.clamp()
+
+    # --- drawing ---
+
+    @staticmethod
+    def answer_layout(question, width):
+        """Returns the spans of the question's indicators, which lead its
+        answer like a list bullet, along with the column the answer's text
+        is indented to and the width it's wrapped to"""
+        indicator = []
+        for i, spans in enumerate(map(indicator_spans, question.indicators)):
+            indicator += ([(" ", 0)] if i else []) + spans
+        indent = ANSWER_INDENT
+        if indicator:
+            indent += sum(len(text) for text, _ in indicator) + 1
+        return indicator, indent, max(width - indent - SCROLL_MARGIN, 1)
+
+    def draw(self, stdscr):
+        stdscr.erase()
+        height, width = stdscr.getmaxyx()
+        if height < 6 or width < 20:
+            put(stdscr, 0, 0, "Window too small", width)
+            stdscr.refresh()
+            return
+        self.draw_header(stdscr, width)
+        body_top, body_height = 2, height - 4
+        lines, blocks, cursor = self.body_lines(width)
+        self.scroll_to(blocks, cursor, body_height, len(lines))
+        for i, spans in enumerate(lines[self.scroll:self.scroll + body_height]):
+            put(stdscr, body_top + i, 0, spans, width)
+        if self.scroll > 0:
+            put(stdscr, body_top, width - 2, "↑", width,
+                color(ACCENT) | curses.A_BOLD)
+        if self.scroll + body_height < len(lines):
+            put(stdscr, body_top + body_height - 1, width - 2, "↓", width,
+                color(ACCENT) | curses.A_BOLD)
+        self.draw_footer(stdscr, height, width)
+        if cursor is not None and self.scroll <= cursor[0] < self.scroll + body_height:
+            show_cursor(True)
+            stdscr.move(body_top + cursor[0] - self.scroll,
+                        min(cursor[1], width - 1))
+        else:
+            show_cursor(False)
+        stdscr.refresh()
+
+    def draw_header(self, stdscr, width):
+        title = self.pages[self.page].title if self.pages else "(no pages)"
+        counter = f"({self.page + 1}/{len(self.pages)})" if self.pages else ""
+        put(stdscr, 0, 1, title, width - len(counter) - 3, curses.A_BOLD)
+        put(stdscr, 0, width - len(counter) - 1, counter, width)
+        put(stdscr, 1, 0, "─" * width, width, curses.A_DIM)
+
+    def draw_progress(self, stdscr, y, width):
+        """Draws a bar of how many of the form's questions are answered,
+        dimmed like the key guide so as not to distract"""
+        questions = [q for page in self.pages for q in page.questions]
+        answered = sum(q.answered for q in questions)
+        label = f" {answered}/{len(questions)} answered"
+        bar_width = max(width - len(label) - 4, 1)
+        filled = (bar_width * answered // len(questions)) if questions else bar_width
+        bar = PROGRESS_FILLED * filled + PROGRESS_EMPTY * (bar_width - filled)
+        put(stdscr, y, 1, f"[{bar}]{label}", width, curses.A_DIM)
+
+    def draw_footer(self, stdscr, height, width):
+        self.draw_progress(stdscr, height - 2, width)
+        if self.message:
+            attr = color(ERROR) if self.message_is_error else 0
+            put(stdscr, height - 1, 1, self.message, width, attr)
+        elif self.buffer is not None:
+            put(stdscr, height - 1, 1, "-- APPEND -- Esc to finish", width,
+                curses.A_BOLD)
+        else:
+            put(stdscr, height - 1, 1,
+                "h/l page  j/k question  a answer  i/I indicator  +/- %  "
+                "e vim  Esc save",
+                width, curses.A_DIM)
+
+    def body_lines(self, width):
+        """Returns the lines of the current page's questions as (text,
+        attr), the [start, end) range of lines of each question, and the
+        (line, column) of the cursor if editing an answer"""
+        lines, blocks, cursor = [], [], None
+        for i, question in enumerate(self.questions):
+            start = len(lines)
+            selected = i == self.question
+            marker = "●" if question.answered else "○"
+            title_attr = curses.A_BOLD | (curses.A_REVERSE if selected else 0)
+            # The title is indented past its marker ("● ") when it wraps
+            title_width = max(width - QUESTION_INDENT - 2 - SCROLL_MARGIN, 1)
+            for j, (s, e) in enumerate(
+                    wrap_segments(question.title, title_width)):
+                prefix = f"{marker} " if j == 0 else "  "
+                lines.append(((" " * QUESTION_INDENT, 0), (prefix, 0),
+                              (question.title[s:e].rstrip(), title_attr)))
+            indicator, indent, text_width = self.answer_layout(question, width)
+            editing = selected and self.buffer is not None
+            if editing:
+                answer_lines = self.buffer.lines
+            elif question.answered:
+                answer_lines = markdown_form.normalize_answer(
+                    question.text).split("\n")
+            else:
+                answer_lines = None
+            # The indicator leads the first line of the answer and the rest
+            # of the answer is indented past it
+            lead = [(" " * ANSWER_INDENT, 0)]
+            if indicator:
+                lead += indicator + [(" ", 0)]
+            if answer_lines is None:
+                lines.append(tuple(lead + [("(no answer)", curses.A_DIM)]))
+                answer_lines = []
+            first = True
+            for row, line in enumerate(answer_lines):
+                segments = wrap_segments(line, text_width)
+                if editing and row == self.buffer.row:
+                    index = segment_of(segments, self.buffer.col)
+                    cursor = (len(lines) + index,
+                              indent + self.buffer.col - segments[index][0])
+                for s, e in segments:
+                    start_spans = lead if first else [(" " * indent, 0)]
+                    lines.append(tuple(start_spans + [(line[s:e], 0)]))
+                    first = False
+            blocks.append((start, len(lines)))
+            if i < len(self.questions) - 1:
+                lines.append(((" ", 0),))
+        if not self.questions:
+            lines.append(((" " * QUESTION_INDENT + "(no questions on this page)",
+                           curses.A_DIM),))
+        return lines, blocks, cursor
+
+    def scroll_to(self, blocks, cursor, body_height, total):
+        """Scrolls so the cursor if any, or else as much of the highlighted
+        question as fits (starting from its title), is visible"""
+        if cursor is not None:
+            top = bottom = cursor[0]
+        elif blocks:
+            top, bottom = blocks[self.question]
+            bottom -= 1
+        else:
+            self.scroll = 0
+            return
+        if bottom >= self.scroll + body_height:
+            self.scroll = bottom - body_height + 1
+        if top < self.scroll:
+            self.scroll = top
+        if cursor is None and bottom - top + 1 > body_height:
+            self.scroll = top
+        # Don't leave blank space at the bottom when scrolled
+        self.scroll = max(min(self.scroll, total - body_height), 0)
+
+
+def put(stdscr, y, x, content, width, attr=0):
+    """Writes content (a string or a sequence of (text, attr) spans) at y, x
+    truncated to fit within width"""
+    spans = [(content, attr)] if isinstance(content, str) else content
+    for text, span_attr in spans:
+        room = width - x - (1 if y == stdscr.getmaxyx()[0] - 1 else 0)
+        if room <= 0:
+            return
+        text = text[:room]
+        try:
+            stdscr.addstr(y, x, text, span_attr)
+        except curses.error:
+            pass
+        x += len(text)
+
+
+def indicator_spans(indicator):
+    """Returns the (text, attr) spans displaying an indicator"""
+    if indicator.kind == markdown_form.PERCENTAGE:
+        start, end = indicator.value
+        difference = indicator.difference
+        if difference > 0:
+            attr = COLORS[TRAFFIC_GREEN] | curses.A_BOLD
+        elif difference < 0:
+            attr = COLORS[TRAFFIC_RED] | curses.A_BOLD
+        else:
+            attr = curses.A_DIM
+        # The arrow is an emoji in the markdown, which is double width
+        shown = f"{difference:+d}" if difference else "±0"
+        return [(f"{start}% → {end}% ", 0), (f"({shown}pp)", attr)]
+    displays = {
+        markdown_form.TRAFFIC_LIGHT: (TRAFFIC_LIGHT_DISPLAY, TRAFFIC_LIGHT_PAIRS),
+        markdown_form.CHECKBOX: (CHECKBOX_DISPLAY, CHECKBOX_PAIRS),
+    }
+    if indicator.kind in displays:
+        display, pairs = displays[indicator.kind]
+        colored, plain = display[indicator.value]
+        pair = pairs[indicator.value]
+        if not COLORS[pair]:
+            return [(plain, curses.A_BOLD)]
+        return [(colored, COLORS[pair] | curses.A_BOLD)]
+    return [(indicator.format(), 0)]
+
+
+def show_cursor(visible):
+    # Not every terminal can hide its cursor
+    try:
+        curses.curs_set(1 if visible else 0)
+    except curses.error:
+        pass
+
+
+def color(pair):
+    return COLORS[pair]
+
+
+def init_colors():
+    if not curses.has_colors():
+        return
+    background = -1
+    try:
+        curses.use_default_colors()
+    except curses.error:
+        background = curses.COLOR_BLACK
+    for pair, (foreground, pair_background) in PAIR_COLORS.items():
+        curses.init_pair(pair, foreground,
+                         background if pair_background is None else pair_background)
+        COLORS[pair] = curses.color_pair(pair)
+
+
+def run(stdscr, path, text):
+    init_colors()
+    stdscr.keypad(True)
+    editor = Editor(path, text)
+    while True:
+        editor.draw(stdscr)
+        try:
+            key = stdscr.get_wch()
+        except curses.error:
+            continue
+        if key == curses.KEY_RESIZE:
+            continue
+        code = editor.handle(stdscr, key)
+        if code is not None:
+            return code
+
+
+def main():
+    if len(sys.argv) != 2:
+        print(__doc__.strip(), file=sys.stderr)
+        sys.exit(2)
+    path = sys.argv[1]
+    with open(path) as f:
+        text = f.read()
+    # Esc is a key of its own here, not the start of an escape sequence
+    os.environ.setdefault("ESCDELAY", "25")
+    try:
+        sys.exit(curses.wrapper(run, path, text))
+    except KeyboardInterrupt:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

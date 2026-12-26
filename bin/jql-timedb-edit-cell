@@ -10,11 +10,22 @@ import subprocess
 import sys
 import tempfile
 
+import markdown_form
+
 from jql import jql_pb2, macro
 from timedb import cycles, pks, schema
 
 
-def _edit_content(content):
+# Tables whose cells are markdown forms (see the markdown_form library) and
+# so are edited with edit-markdown-form rather than vim
+FORM_TABLES = ("vt.form", )
+FORM_EDITOR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                           "edit-markdown-form")
+
+
+def _edit_content(content, form=False):
+    """Edits content in a tmux popup, returning the edited content or None
+    if the edit is abandoned"""
     tmpdir = os.path.join(os.getcwd(), "tmp")
     os.makedirs(tmpdir, exist_ok=True)
     with tempfile.NamedTemporaryFile(suffix=".md", delete=False,
@@ -22,21 +33,37 @@ def _edit_content(content):
         # a new line at the end makes editing in vim easier
         f.write((content + '\n\n').encode("utf-8"))
         fname = f.name
-    call = [
-        "tmux", "popup", "-h", "75%", "-w", "75%", "-E", "/usr/bin/vim", "-nw",
-        "-q", fname
-    ]
+    if form:
+        # The editor is a python tool so it needs the libraries on the
+        # PYTHONPATH, which the popup doesn't necessarily inherit
+        editor = [
+            "env", f"PYTHONPATH={os.environ.get('PYTHONPATH', '')}",
+            FORM_EDITOR, fname
+        ]
+    else:
+        editor = ["/usr/bin/vim", "-nw", "-q", fname]
+    call = ["tmux", "popup", "-h", "75%", "-w", "75%", "-E"] + editor
     subprocess.Popen(call).wait()
     with open(fname) as f:
-        return f.read().strip()
+        new_content = f.read().strip()
+    if form:
+        # The form editor exits without saving if the file isn't a valid
+        # form, in which case it may have been left with invalid edits from
+        # vim. The tmux popup doesn't reliably give the editor's exit code
+        # so check the form directly.
+        try:
+            markdown_form.parse(new_content)
+        except markdown_form.ParseError:
+            return None
+    return new_content
 
 
 def _edit_cell(dbms, table, pk, column):
     resp = dbms.GetRow(jql_pb2.GetRowRequest(table=table, pk=pk))
     cmap = {c.name: i for i, c in enumerate(resp.columns)}
     content = resp.row.entries[cmap[column]].formatted if column in cmap else ''
-    new_content = _edit_content(content)
-    if new_content == content:
+    new_content = _edit_content(content, form=table in FORM_TABLES)
+    if new_content is None or new_content == content:
         return
     resp = dbms.WriteRow(
         jql_pb2.WriteRowRequest(
