@@ -1,12 +1,30 @@
 import collections
 import json
 
-from timedb import pks, schema
+from timedb import goals, habits, pks, schema
 from timedb.virtual_gateway import common
 from timedb import client_utils
 from timedb.virtual_gateway.practices import PracticesBackend
 
 from jql import jql_pb2, jql_pb2_grpc
+
+
+CLASS_COLUMN = "A Class"
+
+
+def _with_class_grouping(request):
+    """Returns a copy of the request whose first grouping is by class since
+    the review's entries (stats, habits, workstreams, projects, and goals)
+    don't make sense listed together"""
+    grouped = jql_pb2.ListRowsRequest()
+    grouped.CopyFrom(request)
+    groupings = list(grouped.group_by.groupings)
+    if any(grouping.field == CLASS_COLUMN for grouping in groupings):
+        return grouped
+    del grouped.group_by.groupings[:]
+    grouped.group_by.groupings.extend(
+        [jql_pb2.RequestedGrouping(field=CLASS_COLUMN)] + groupings)
+    return grouped
 
 
 class ReviewBackend(jql_pb2_grpc.JQLServicer):
@@ -19,20 +37,21 @@ class ReviewBackend(jql_pb2_grpc.JQLServicer):
     def ListRows(self, request, context):
         # TODO support setting this via filter so I can review any cycle
         # TODO all entries need attention cycles
-        ancestor_pk = self._query_active_cycle_pk()
-        descendants = self._query_descendants(ancestor_pk)
+        ancestor_pk = habits.query_active_cycle_pk(self.client)
+        descendants = habits.query_descendants(self.client, ancestor_pk)
         primary, cmap = client_utils.list_rows_meta(descendants)
         task_pks = [row.entries[primary].formatted for row in descendants.rows]
         fields, _ = client_utils.get_fields_for_items_by_pk(self.client,
                                                 schema.Tables.Tasks, task_pks)
         rows = {}
-        progresses, plan2workstreams = self._breakdown_progress(descendants)
-        progresses.update(self._incremental_progress(descendants))
-        rows.update(self._workstream_entries(descendants, progresses))
-        rows.update(self._projects_and_goals(descendants, progresses, fields, plan2workstreams))
+        progress = goals.Progress(self.client, descendants)
+        workstreams, project2progress, goal2progress = progress.calculate()
+        rows.update(self._workstream_entries(progress, workstreams))
+        rows.update(self._project_and_goal_entries(project2progress, goal2progress))
         rows.update(self._habit_entries(descendants))
         rows.update(self._stat_entries(descendants, fields))
-        return common.list_rows('vt.review', rows, request)
+        return common.list_rows('vt.review', rows,
+                                _with_class_grouping(request))
 
     def _stat_entries(self, tasks, fields):
         primary, cmap = client_utils.list_rows_meta(tasks)
@@ -105,30 +124,9 @@ class ReviewBackend(jql_pb2_grpc.JQLServicer):
         return rows
 
     def _habit_entries(self, tasks):
-        primary, cmap = client_utils.list_rows_meta(tasks)
-        habit_tasks = [
-            task for task in tasks.rows if task.entries[cmap[
-                schema.Fields.Indirect]].formatted == 'regularity'
-        ]
-        task2children = collections.defaultdict(list)
-        for task in tasks.rows:
-            parent = task.entries[cmap[schema.Fields.PrimaryGoal]].formatted
-            task2children[parent].append(task)
         rows = {}
-        for habit in habit_tasks:
-            habit_pk = habit.entries[primary].formatted
-            children = [task for task in task2children[habit_pk]]
-            successes = len([
-                child for child in children
-                if child.entries[cmap[schema.Fields.Status]].formatted ==
-                schema.Values.StatusSatisfied
-            ])
-            total = len([
-                child for child in children
-                if child.entries[cmap[schema.Fields.Status]].formatted not in
-                schema.active_statuses()
-            ])
-            success_rate = ((successes * 100) // total) if total > 0 else 100
+        for habit_pk, rate in habits.success_rates(tasks).items():
+            success_rate = rate.percentage
             success_rate_str = f"\033[32m{success_rate}%\033[0m"  # green colored
             if success_rate < 100:
                 # TODO would be good to color this based on a custom value for expected success rate
@@ -138,66 +136,30 @@ class ReviewBackend(jql_pb2_grpc.JQLServicer):
                 "A Class": ["Habit"],
                 # TODO full pk not necessary here - remove params, span, indirect
                 "Description": [habit_pk],
-                "Successes": [str(successes)],
-                "Total": [str(total)],
+                "Successes": [str(rate.successes)],
+                "Total": [str(rate.total)],
                 # TODO would be good to support a "hit rate" based on how frequently the habit
                 # is expected to happen
                 "Z Success Rate": [success_rate_str],
             }
         return rows
 
-    def _projects_and_goals(self, tasks, progresses, fields, plan2workstreams):
-        primary, cmap = client_utils.list_rows_meta(tasks)
-        project2workstreams = collections.defaultdict(list)
-        goal2projects = collections.defaultdict(list)
-        pk2task = {row.entries[primary].formatted: row for row in tasks.rows}
-        for pk, attrs in fields.items():
-            task = pk2task[pk]
-            action = task.entries[cmap[schema.Fields.Action]].formatted
-            direct = task.entries[cmap[schema.Fields.Direct]].formatted
-            if schema.ProjectManagementValues.is_phase_action(action):
-                project2workstreams[pk]
-                if action == schema.ProjectManagementValues.ActionExecuteProjectPlan:
-                    project2workstreams[pk] = plan2workstreams[direct]
-
-                for workstream in fields[pk]['Workstream']:
-                    if client_utils.is_foreign(workstream) and client_utils.parse_foreign(
-                            workstream)[0] == schema.Tables.Tasks:
-                        project2workstreams[pk].append(
-                            client_utils.parse_foreign(workstream)[1])
-                for goal in fields[pk]['Goal']:
-                    if client_utils.is_foreign(goal) and client_utils.parse_foreign(
-                            goal)[0] == schema.Tables.Tasks:
-                        goal2projects[client_utils.parse_foreign(goal)[1]].append(pk)
-            elif schema.ProjectManagementValues.is_goal_action(action):
-                goal2projects[pk]
+    def _project_and_goal_entries(self, project2progress, goal2progress):
         entries = {}
-        project2progress = {pk: ProgressAmount() for pk in project2workstreams}
-        for project_pk, workstreams in project2workstreams.items():
-            for workstream in workstreams:
-                progress = progresses[workstream]
-                project2progress[project_pk].progress += progress.progress
-                project2progress[project_pk].total += progress.total
-
         # TODO also display plans in this list
-        for project_pk, progress in project2progress.items():
-            entries[project_pk] = {
-                "_pk": [project_pk],
+        for project, progress in project2progress.items():
+            entries[project] = {
+                "_pk": [project],
                 "A Class": ["Project"],
                 # TODO full pk not necessary here - remove params and span
-                "Description": [f"@{{tasks {project_pk}}}"],
+                "Description": [f"@{{{project}}}"],
                 "Progress": [str(progress.progress)],
                 "Total": [str(progress.total)],
                 "Z %": [
                     f"{(str(progress.percentage()) + '%').ljust(5)} {progress.bar()}"
                 ],
             }
-        for goal_pk, project_pks in goal2projects.items():
-            progress = ProgressAmount()
-            for project_pk in project_pks:
-                project_progress = project2progress[project_pk]
-                progress.progress = project_progress.progress
-                progress.total += project_progress.total
+        for goal_pk, progress in goal2progress.items():
             entries[goal_pk] = {
                 "_pk": [goal_pk],
                 "A Class": ["Goal"],
@@ -211,237 +173,20 @@ class ReviewBackend(jql_pb2_grpc.JQLServicer):
             }
         return entries
 
-    def _workstream_entries(self, tasks, progresses):
+    def _workstream_entries(self, progress, workstreams):
         entries = {}
-        pk2task = {}
-        primary, cmap = client_utils.list_rows_meta(tasks)
-        for task in tasks.rows:
-            pk2task[task.entries[primary].formatted] = task
-        for workstream, progress in progresses.items():
-            if workstream in pk2task:
-                entry_pk = f"@{{tasks {workstream}}}"
-                task = pk2task[workstream]
-                action = task.entries[cmap[schema.Fields.Action]].formatted
-                direct = task.entries[cmap[schema.Fields.Direct]].formatted
-                entry_description = f"{action} {direct}"
-            else:
-                entry_pk = f"@{{nouns {workstream}}}"
-                entry_description = workstream
+        for workstream, amount in workstreams.items():
             entries[workstream] = {
-                "_pk": [entry_pk],
+                "_pk": [f"@{{{workstream}}}"],
                 "A Class": ["Workstream"],
-                # TODO technically I need to include any prepositions from the action
-                # so should use the pk library, but this is good enough for most purposes
-                "Description": [entry_description],
-                "Progress": [str(progress.progress)],
-                "Total": [str(progress.total)],
+                "Description": [progress.describe(workstream)],
+                "Progress": [str(amount.progress)],
+                "Total": [str(amount.total)],
                 "Z %": [
-                    f"{(str(progress.percentage()) + '%').ljust(5)} {progress.bar()}"
+                    f"{(str(amount.percentage()) + '%').ljust(5)} {amount.bar()}"
                 ],
             }
         return entries
 
-    def _breakdown_progress(self, tasks):
-        primary, cmap = client_utils.list_rows_meta(tasks)
-        task2children = collections.defaultdict(list)
-        pk2task = {}
-        for task in tasks.rows:
-            parent = task.entries[cmap[schema.Fields.PrimaryGoal]].formatted
-            pk = task.entries[primary].formatted
-            task2children[parent].append(task)
-            pk2task[pk] = task
-        # Explicit breakdowns
-        breakdown_tasks = [
-            task.entries[primary].formatted for task in tasks.rows if
-            task.entries[cmap[schema.Fields.Indirect]].formatted == 'breakdown'
-        ]
-        plan_tasks = [
-            task.entries[primary].formatted for task in tasks.rows
-            if task.entries[cmap[schema.Fields.Action]].formatted == schema.ProjectManagementValues.ActionExecuteProjectPlan
-        ]
-        breakdowns = [
-            pk2task[pk].entries[cmap[schema.Fields.Direct]].formatted
-            for pk in breakdown_tasks
-        ]
-        plan_workstreams = []
-        plan2workstreams = collections.defaultdict(list)
-        # TODO if a path-to-match could support multiple values then we could
-        # query all plans in parallel instead of in separate requests
-        for plan_task in plan_tasks:
-            plan = pk2task[plan_task].entries[cmap[
-                schema.Fields.Direct]].formatted
-            resp = self._query_plan_workstreams(plan)
-            primary = client_utils.get_primary(resp)
-            for row in resp.rows:
-                workstream = row.entries[primary].formatted
-                plan_workstreams.append(workstream)
-                plan2workstreams[plan].append(workstream)
-        breakdowns.extend(plan_workstreams)
-        all_children = self._query_workstream_children(breakdowns)
-        noun_progress = {
-            breakdown: ProgressAmount()
-            for breakdown in breakdowns
-        }
-        noun_primary, noun_cmap = client_utils.list_rows_meta(all_children)
-        for child in all_children.rows:
-            parent = child.entries[noun_cmap[schema.Fields.Parent]].formatted
-            status = child.entries[noun_cmap[schema.Fields.Status]].formatted
-            noun_progress[parent].total += 1
-            if status not in schema.active_statuses():
-                noun_progress[parent].progress += 1
-        # For plans we go based on the status of the noun. For explicit breakdowns
-        # we go based on the status of the tasks.
-        progresses = {}
-        for plan_workstream in plan_workstreams:
-            progresses[plan_workstream] = noun_progress[plan_workstream]
-        for breakdown_task in breakdown_tasks:
-            children = task2children[breakdown_task]
-            progress = len(
-                set([
-                    child.entries[cmap[schema.Fields.Direct]].formatted
-                    for child in children
-                    if child.entries[cmap[schema.Fields.Status]].formatted
-                    not in schema.active_statuses()
-                ]))
-            breakdown = pk2task[breakdown_task].entries[cmap[
-                schema.Fields.Direct]].formatted
-            progresses[breakdown_task] = ProgressAmount(
-                progress, noun_progress[breakdown].total)
-        return progresses, plan2workstreams
 
-    def _incremental_progress(self, tasks):
-        primary, cmap = client_utils.list_rows_meta(tasks)
-        incrementals = [
-            task.entries[primary].formatted for task in tasks.rows
-            if task.entries[cmap[schema.Fields.Indirect]].formatted ==
-            'incrementality'
-        ]
-        task2children = collections.defaultdict(list)
-        pk2task = {}
-        for task in tasks.rows:
-            parent = task.entries[cmap[schema.Fields.PrimaryGoal]].formatted
-            pk = task.entries[primary].formatted
-            task2children[parent].append(task)
-            pk2task[pk] = task
-        progress = {
-            incremental: ProgressAmount()
-            for incremental in incrementals
-        }
-        for incremental in incrementals:
-            task = pk2task[incremental]
-            children = task2children[incremental]
-            params = task.entries[cmap[schema.Fields.Parameters]].formatted
-            param_values = eval(f"dict({params})")
-            end_delta = 1 if param_values['start'] < param_values['end'] else -1
-            task_values = list(
-                range(param_values['start'], param_values['end'] + end_delta,
-                      param_values['delta']))
-            max_i = 0
-            for child in children:
-                params = child.entries[cmap[
-                    schema.Fields.Parameters]].formatted
-                if 'fmt' in param_values:
-                    cur_index = param_values['fmt'].split(" ").index("{cur}")
-                    cur_value = int(params.split(" ")[cur_index])
-                else:
-                    cur_value = int(params)
-                if cur_value not in task_values:
-                    continue
-                index_of_child = task_values.index(cur_value)
-                max_i = max(max_i, index_of_child)
-            progress[incremental] = ProgressAmount(max_i + 1, len(task_values))
-        return progress
-
-    def _query_descendants(self, ancestor_pk):
-        return self.client.ListRows(
-            jql_pb2.ListRowsRequest(
-                table=schema.Tables.Tasks,
-                conditions=[
-                    jql_pb2.Condition(requires=[
-                        jql_pb2.Filter(
-                            column=schema.Fields.PrimaryGoal,
-                            path_to_match=jql_pb2.PathToMatch(
-                                value=ancestor_pk),
-                        ),
-                    ])
-                ],
-            ))
-
-    def _query_plan_workstreams(self, plan_pk):
-        return self.client.ListRows(
-            jql_pb2.ListRowsRequest(
-                table=schema.Tables.Nouns,
-                conditions=[
-                    jql_pb2.Condition(requires=[
-                        jql_pb2.Filter(
-                            column=schema.Fields.Parent,
-                            path_to_match=jql_pb2.PathToMatch(value=plan_pk),
-                        ),
-                        jql_pb2.Filter(
-                            column=schema.Fields.Feed,
-                            equal_match=jql_pb2.EqualMatch(value='manual'),
-                        ),
-                    ])
-                ],
-            ))
-
-    def _query_workstream_children(self, workstreams):
-        return self.client.ListRows(
-            jql_pb2.ListRowsRequest(
-                table=schema.Tables.Nouns,
-                conditions=[
-                    jql_pb2.Condition(requires=[
-                        jql_pb2.Filter(
-                            column=schema.Fields.Parent,
-                            in_match=jql_pb2.InMatch(values=workstreams),
-                        ),
-                    ])
-                ],
-            ))
-
-    def _query_active_cycle_pk(self):
-        tasks = self.client.ListRows(
-            jql_pb2.ListRowsRequest(
-                table=schema.Tables.Tasks,
-                conditions=[
-                    jql_pb2.Condition(requires=[
-                        jql_pb2.Filter(
-                            column=schema.Fields.Status,
-                            equal_match=jql_pb2.EqualMatch(
-                                value=schema.Values.StatusHabitual),
-                        ),
-                        jql_pb2.Filter(
-                            column=schema.Fields.Action,
-                            equal_match=jql_pb2.EqualMatch(value='Accomplish'),
-                        ),
-                        jql_pb2.Filter(
-                            column=schema.Fields.Direct,
-                            equal_match=jql_pb2.EqualMatch(value='set goals'),
-                        ),
-                    ])
-                ],
-            ))
-        primary = client_utils.get_primary(tasks)
-        return tasks.rows[0].entries[primary].formatted
-
-
-class ProgressAmount(object):
-
-    def __init__(self, progress=0, total=0):
-        self.progress = progress
-        self.total = total
-
-    def __repr__(self):
-        return str(dict(progres=self.progress, total=self.total))
-
-    def percentage(self):
-        if self.total == 0:
-            return 0
-        return int(self.progress * 100 / self.total)
-
-    def bar(self):
-        blocks = self.percentage() // 4
-        bar = "█" * blocks
-        bar += " " * (25 - blocks)
-        bar += "|"
-        return bar
+ProgressAmount = goals.ProgressAmount

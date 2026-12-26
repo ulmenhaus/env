@@ -9,6 +9,14 @@ Keys:
     h / l     previous / next page
     j / k     next / previous question
     a         edit the highlighted question's answer (Esc to finish)
+    d         delete the highlighted question's answer (keeping its
+              indicators)
+    n         answer the highlighted question "N/a" (keeping its
+              indicators) and move on to the next question, on the next
+              page if it's the last on its page
+    L         line mode: highlight one line of the highlighted question's
+              answer at a time, j / k to move between lines, d to delete
+              the line and Esc to leave line mode
     i / I     cycle the highlighted question's indicator (its rating,
               checkbox or traffic light) forwards / backwards
     + / -     raise / lower the percentage the highlighted question's
@@ -29,6 +37,7 @@ import sys
 import markdown_form
 
 ESC = "\x1b"
+NOT_APPLICABLE = "N/a"
 VIM = "vim"
 PROGRESS_FILLED = "█"
 PROGRESS_EMPTY = "░"
@@ -190,6 +199,9 @@ class Editor(object):
         # The highlighted question of each page
         self.selected = {}
         self.buffer = None
+        # The highlighted line of the highlighted question's answer when in
+        # line mode
+        self.line = None
         self.scroll = 0
         self.message = ""
         self.message_is_error = False
@@ -238,6 +250,9 @@ class Editor(object):
         if self.buffer is not None:
             self.handle_append(stdscr, key)
             return None
+        if self.line is not None:
+            self.handle_line(key)
+            return None
         confirming, self.confirm_exit = self.confirm_exit, False
         if key == ESC:
             if not self.broken:
@@ -271,6 +286,17 @@ class Editor(object):
                 # Only the answer's text is edited: its indicators are
                 # changed with i/I and +/-
                 self.buffer = TextBuffer(self.questions[self.question].text)
+        elif key == "d":
+            self.delete_answer()
+        elif key == "n":
+            self.answer_not_applicable()
+        elif key == "L":
+            if self.broken:
+                self.notify("Invalid form: e to fix", True)
+            elif not self.questions or not self.answer_lines():
+                self.notify("This question has no answer to go through", True)
+            else:
+                self.line = 0
         elif key in ("i", "I"):
             self.change_indicator(lambda i: i.cyclable,
                                   lambda i: i.cycled(1 if key == "i" else -1),
@@ -283,6 +309,72 @@ class Editor(object):
         elif key == "e":
             self.edit_in_vim(stdscr)
         return None
+
+    def delete_answer(self):
+        """Deletes the text of the highlighted question's answer. Its
+        indicators are kept since they're changed with i/I and +/-."""
+        if self.broken:
+            self.notify("Invalid form: e to fix", True)
+            return
+        if not self.questions:
+            self.notify("There's no question on this page", True)
+            return
+        question = self.questions[self.question]
+        indicators, text = markdown_form.split_answer(question.answer)
+        if not text.strip():
+            self.notify("This question has no answer to delete", True)
+            return
+        question.answer = markdown_form.join_answer(indicators, "")
+        self.notify("Answer deleted (Ctrl-C to exit without saving)")
+
+    def answer_not_applicable(self):
+        """Answers the highlighted question NOT_APPLICABLE and moves on to
+        the next question"""
+        if self.broken:
+            self.notify("Invalid form: e to fix", True)
+            return
+        if not self.questions:
+            self.notify("There's no question on this page to answer", True)
+            return
+        question = self.questions[self.question]
+        question.answer = markdown_form.join_answer(question.indicators,
+                                                    NOT_APPLICABLE)
+        if self.question < len(self.questions) - 1:
+            self.selected[self.page] = self.question + 1
+        elif self.page < len(self.pages) - 1:
+            self.page += 1
+            self.selected[self.page] = 0
+            self.scroll = 0
+
+    def answer_lines(self):
+        """The lines of the highlighted question's answer's text (as
+        they're displayed)"""
+        question = self.questions[self.question]
+        if not question.answered:
+            return []
+        return markdown_form.normalize_answer(question.text).split("\n")
+
+    def handle_line(self, key):
+        self.notify("")
+        lines = self.answer_lines()
+        if key == ESC:
+            self.line = None
+        elif key in ("j", curses.KEY_DOWN):
+            self.line = min(self.line + 1, len(lines) - 1)
+        elif key in ("k", curses.KEY_UP):
+            self.line = max(self.line - 1, 0)
+        elif key == "d":
+            del lines[self.line]
+            question = self.questions[self.question]
+            question.answer = markdown_form.normalize_answer(
+                markdown_form.join_answer(question.indicators,
+                                          "\n".join(lines)))
+            remaining = len(self.answer_lines())
+            if remaining:
+                self.line = min(self.line, remaining - 1)
+            else:
+                self.line = None
+                self.notify("Deleted the answer's last line")
 
     def change_indicator(self, applies, change, description):
         """Changes the first of the highlighted question's indicators that
@@ -394,7 +486,8 @@ class Editor(object):
             put(stdscr, body_top + body_height - 1, width - 2, "↓", width,
                 color(ACCENT) | curses.A_BOLD)
         self.draw_footer(stdscr, height, width)
-        if cursor is not None and self.scroll <= cursor[0] < self.scroll + body_height:
+        if (self.buffer is not None and cursor is not None and
+                self.scroll <= cursor[0] < self.scroll + body_height):
             show_cursor(True)
             stdscr.move(body_top + cursor[0] - self.scroll,
                         min(cursor[1], width - 1))
@@ -428,16 +521,23 @@ class Editor(object):
         elif self.buffer is not None:
             put(stdscr, height - 1, 1, "-- APPEND -- Esc to finish", width,
                 curses.A_BOLD)
+        elif self.line is not None:
+            put(stdscr, height - 1, 1,
+                "-- LINE -- j/k line  d delete line  Esc done", width,
+                curses.A_BOLD)
         else:
             put(stdscr, height - 1, 1,
-                "h/l page  j/k question  a answer  i/I indicator  +/- %  "
+                "h/l page  j/k question  a answer  n n/a  d delete  L lines  "
+                "i/I indicator  "
+                "+/- %  "
                 "e vim  Esc save",
                 width, curses.A_DIM)
 
     def body_lines(self, width):
         """Returns the lines of the current page's questions as (text,
         attr), the [start, end) range of lines of each question, and the
-        (line, column) of the cursor if editing an answer"""
+        (line, column) of the cursor if editing an answer (or of the
+        highlighted line in line mode)"""
         lines, blocks, cursor = [], [], None
         for i, question in enumerate(self.questions):
             start = len(lines)
@@ -475,9 +575,15 @@ class Editor(object):
                     index = segment_of(segments, self.buffer.col)
                     cursor = (len(lines) + index,
                               indent + self.buffer.col - segments[index][0])
+                highlighted = (selected and self.line == row and
+                               self.buffer is None)
+                if highlighted:
+                    cursor = (len(lines), indent)
                 for s, e in segments:
                     start_spans = lead if first else [(" " * indent, 0)]
-                    lines.append(tuple(start_spans + [(line[s:e], 0)]))
+                    lines.append(tuple(start_spans + [
+                        (line[s:e], curses.A_REVERSE if highlighted else 0)
+                    ]))
                     first = False
             blocks.append((start, len(lines)))
             if i < len(self.questions) - 1:
