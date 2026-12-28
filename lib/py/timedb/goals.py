@@ -5,11 +5,13 @@ Something is a project if it's either
 * a noun whose Relation is Project
 * a task with a .Class of @{nouns Project}
 
-A project's .Workstream assertions reference its workstreams, each of which
-is one of
+A project's .ProjectPlan assertions reference its project plans (nouns),
+each progressing with each finished child noun of the plan's workstreams
+(the nouns under the plan whose Feed is manual).
 
-* a project plan (a noun): progressing with each finished child noun of
-  the plan's workstreams (the nouns under the plan whose Feed is manual)
+A project's .Workstream assertions reference its workstreams (tasks), each
+of which is one of
+
 * a breakdown (a task with "breakdown" as its indirect): progressing with
   each distinct direct of its finished child tasks, out of the nouns under
   the breakdown's direct
@@ -27,9 +29,13 @@ is one of
 
 A project's .Goal assertions reference the goals it contributes to (tasks
 with a goal action, see schema.ProjectManagementValues.is_goal_action). A
-project's progress is the sum of its workstreams' and a goal's progress is
-the sum of the unique workstreams of all the projects that have it as a
-goal.
+project's progress is the sum of its project plans' and workstreams' and a
+goal's progress is the sum of the unique project plans and workstreams of
+all the projects that have it as a goal. (Below, "workstreams" includes
+project plans where it's about progress, e.g. in Progress.calculate.)
+
+A .Workstream referencing a noun or a .ProjectPlan referencing a task is
+ignored.
 
 Progress can be calculated as of a date, counting only the work done before
 then: tasks starting before the date and nouns finished before it. A noun
@@ -94,6 +100,15 @@ def goal_name(goal_pk):
 
 
 PROJECT_RELATION = "Project"
+WORKSTREAM_RELATION = ".Workstream"
+PROJECT_PLAN_RELATION = ".ProjectPlan"
+GOAL_RELATION = ".Goal"
+# The table of the entries each relation from a project to the things that
+# progress it references
+_WORKSTREAM_TABLES = {
+    WORKSTREAM_RELATION: schema.Tables.Tasks,
+    PROJECT_PLAN_RELATION: schema.Tables.Nouns,
+}
 PROJECT_CLASS = "@{nouns Project}"
 BREAKDOWN = "breakdown"
 INCREMENTALITY = "incrementality"
@@ -225,14 +240,20 @@ class Progress(object):
         if project_statuses:
             assns = self._list(schema.Tables.Assertions, [
                 _in(schema.Fields.Arg0, list(project_statuses)),
-                _in(schema.Fields.Relation, [".Workstream", ".Goal"]),
+                _in(schema.Fields.Relation,
+                    [WORKSTREAM_RELATION, PROJECT_PLAN_RELATION, GOAL_RELATION]),
             ], order_by=schema.Fields.Order)
             for assn in assns.values():
                 ref = assn[schema.Fields.Arg1]
                 if not ref or not client_utils.is_foreign(ref):
                     continue
                 project = assn[schema.Fields.Arg0]
-                if assn[schema.Fields.Relation] == ".Workstream":
+                relation = assn[schema.Fields.Relation]
+                if relation in _WORKSTREAM_TABLES:
+                    # Project plans and workstreams count towards progress alike
+                    table, _ = client_utils.parse_foreign(ref)
+                    if table != _WORKSTREAM_TABLES[relation]:
+                        continue
                     workstream = client_utils.strip_foreign(ref)
                     if workstream not in self.project_workstreams[project]:
                         self.project_workstreams[project].append(workstream)

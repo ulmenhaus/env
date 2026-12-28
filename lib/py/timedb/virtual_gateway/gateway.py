@@ -1,4 +1,4 @@
-from timedb.virtual_gateway import active_reminders, attributes, form, habituals, ideas, kits, practices, profiles, project_initiatives, relatives, reminders, review, schema_builder, templates, tools
+from timedb.virtual_gateway import active_reminders, attributes, form, goal_builder, habituals, ideas, kits, practices, profiles, project_initiatives, relatives, reminders, review, schema_builder, templates, tools
 
 from jql import jql_pb2_grpc
 
@@ -11,6 +11,7 @@ class Gateway(jql_pb2_grpc.JQLServicer):
             "vt.active_reminders": active_reminders.ActiveRemindersBackend(client),
             "vt.attributes": attributes.AttributesBackend(client),
             "vt.form": form.FormBackend(client),
+            "vt.goal_builder": goal_builder.GoalBuilderBackend(client),
             "vt.habituals": habituals.HabitualsBackend(client),
             "vt.ideas": ideas.IdeasBackend(client),
             "vt.kits": kits.KitsBackend(client),

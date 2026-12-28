@@ -106,9 +106,11 @@ class ProjectManagementValues(object):
     ActionExecuteProjectPlan = "Execute"
     ActionFocusOnArea = "Focus"
 
+    GoalActions = ("Extend", "Improve", "Sustain")
+
     @staticmethod
     def is_goal_action(action):
-        return action in ["Extend", "Improve", "Sustain"]
+        return action in ProjectManagementValues.GoalActions
 
     @staticmethod
     def is_phase_action(action):

@@ -55,7 +55,6 @@ The table is read-only except for:
   entry itself
 """
 
-import ast
 import collections
 
 from timedb import client_utils, pks, schema
@@ -464,102 +463,15 @@ def _dimension_values(rows):
 
 
 def _write_dimensions(client, full_pk, value, existing):
-    """Writes the item's dimensions. A bulleted list (even of one) sets the
-    dimensions to exactly those listed, an empty value removes them all,
-    and any other value toggles that single dimension, which is what the
-    jql client sends when a value is selected from the enum."""
-    if not value or value.startswith("* "):
-        _replace_attribute(client, full_pk, DIMENSION_FIELD,
-                           _from_bulleted_list(value), existing)
-        return
-    matching = [assn_pk for assn_pk, current in existing if current == value]
-    for assn_pk in matching:
-        client.DeleteRow(
-            jql_pb2.DeleteRowRequest(
-                table=schema.Tables.Assertions,
-                pk=assn_pk,
-            ))
-    if matching:
-        return
-    orders = [_order_of(assn_pk) for assn_pk, _ in existing]
-    if None in orders:
-        # We can't tell which orders are taken, so renumber them all
-        _replace_attribute(client, full_pk, DIMENSION_FIELD,
-                           [current for _, current in existing] + [value],
-                           existing)
-        return
-    _insert_attribute(client, full_pk, DIMENSION_FIELD, value,
-                      max(orders, default=-1) + 1)
+    """Writes the item's dimensions (see common.toggle_attribute)"""
+    common.toggle_attribute(client, full_pk, DIMENSION_FIELD, value, existing)
 
 
-def _from_bulleted_list(value):
-    return value[2:].split("\n* ") if value else []
-
-
-def _order_of(assn_pk):
-    """Returns the order of an assertion from its pk, or None if the pk
-    isn't in the format that includes it"""
-    try:
-        _relation, _arg0, order = ast.literal_eval(assn_pk)
-        return int(order)
-    except (ValueError, SyntaxError, TypeError):
-        return None
-
-
-def _replace_attribute(client, full_pk, field, values, existing):
-    """Replaces all of the item's assertions for the attribute with ones for
-    the given values, in order"""
-    for assn_pk, _ in existing:
-        client.DeleteRow(
-            jql_pb2.DeleteRowRequest(
-                table=schema.Tables.Assertions,
-                pk=assn_pk,
-            ))
-    for order, value in enumerate(values):
-        _insert_attribute(client, full_pk, field, value, order)
-
-
-def _insert_attribute(client, full_pk, field, value, order):
-    fields = {
-        schema.Fields.Relation: f".{field}",
-        schema.Fields.Arg0: full_pk,
-        schema.Fields.Arg1: value,
-        schema.Fields.Order: str(order),
-    }
-    client.WriteRow(
-        jql_pb2.WriteRowRequest(
-            table=schema.Tables.Assertions,
-            pk=pks.pk_for_assertion(fields),
-            fields=fields,
-            insert_only=True,
-        ))
-
-
-def _overwrite_attribute(client, full_pk, field, value, existing):
-    """Sets the value of the item's attribute to the given value, overwriting
-    the existing assertion in place if there is one (and removing any others
-    for the attribute so that it's left with just the given value). An empty
-    value removes the attribute altogether."""
-    to_delete = [assn_pk for assn_pk, _ in existing]
-    if value:
-        if existing:
-            assn_pk, _ = existing[0]
-            to_delete = to_delete[1:]
-            client.WriteRow(
-                jql_pb2.WriteRowRequest(
-                    table=schema.Tables.Assertions,
-                    pk=assn_pk,
-                    fields={schema.Fields.Arg1: value},
-                    update_only=True,
-                ))
-        else:
-            _insert_attribute(client, full_pk, field, value, 0)
-    for assn_pk in to_delete:
-        client.DeleteRow(
-            jql_pb2.DeleteRowRequest(
-                table=schema.Tables.Assertions,
-                pk=assn_pk,
-            ))
+_from_bulleted_list = common.from_bulleted_list
+_order_of = common.order_of
+_replace_attribute = common.replace_attribute
+_insert_attribute = common.insert_attribute
+_overwrite_attribute = common.overwrite_attribute
 
 
 def _used_by(types, fields):
