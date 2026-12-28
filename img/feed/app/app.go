@@ -4,6 +4,8 @@ package app
 
 import (
 	"context"
+	"encoding/base64"
+	"fmt"
 
 	"github.com/jroimartin/gocui"
 	"github.com/ulmenhaus/env/img/feed/ui"
@@ -11,6 +13,7 @@ import (
 	"github.com/ulmenhaus/env/img/jql/cli"
 	"github.com/ulmenhaus/env/lib/go/timedb"
 	"github.com/ulmenhaus/env/proto/jql/jqlpb"
+	"google.golang.org/protobuf/proto"
 )
 
 // Tool is the feed UI
@@ -126,7 +129,53 @@ func (t *Tool) Bind(g *gocui.Gui) error {
 			Value: pk,
 		})
 	}
-	return g.SetKeybinding("", 'S', gocui.ModNone, goToSkillsetPractices)
+	if err := g.SetKeybinding("", 'S', gocui.ModNone, goToSkillsetPractices); err != nil {
+		return err
+	}
+
+	goToRelatives := func(g *gocui.Gui, v *gocui.View) error {
+		if mv.Mode != ui.MainViewModeListBar {
+			mv.Edit(v, gocui.Key(0), ',', gocui.ModNone)
+			return nil
+		}
+		pk, err := mv.GetSelectedPK(g, v)
+		if err != nil {
+			return err
+		}
+		req := &jqlpb.ListRowsRequest{
+			Table: "vt.relatives",
+			Conditions: []*jqlpb.Condition{
+				{
+					Requires: []*jqlpb.Filter{
+						{
+							Column: "-> Item",
+							Match: &jqlpb.Filter_EqualMatch{EqualMatch: &jqlpb.EqualMatch{
+								Value: fmt.Sprintf("%s %s", timedb.TableNouns, pk),
+							}},
+						},
+					},
+				},
+			},
+			GroupBy: &jqlpb.GroupBy{
+				Groupings: []*jqlpb.RequestedGrouping{
+					{Field: "Relation"},
+				},
+			},
+			OrderBy: "A Date",
+			Dec:     true,
+		}
+		data, err := proto.Marshal(req)
+		if err != nil {
+			return err
+		}
+		if err := t.persist(); err != nil {
+			return err
+		}
+		cfg.Table = ""
+		cfg.Query = base64.StdEncoding.EncodeToString(data)
+		return cfg.SwitchTool("jql", "")
+	}
+	return g.SetKeybinding("", ',', gocui.ModNone, goToRelatives)
 }
 
 func quit(g *gocui.Gui, v *gocui.View) error {

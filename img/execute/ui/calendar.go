@@ -75,6 +75,21 @@ func (mv *MainView) toggleCalendar(g *gocui.Gui, v *gocui.View) error {
 	if mv.MainViewMode != MainViewModeListBar {
 		return nil
 	}
+	hoveredID := ""
+	if mv.span == timedb.Today {
+		item, _, err := mv.selectedReminder(g)
+		if err != nil {
+			return err
+		}
+		hoveredID = item.ReminderArg0
+	}
+	return mv.openCalendar(hoveredID)
+}
+
+// openCalendar shows the calendar with the given reminder (a bare id, e.g. the one
+// hovered over in the today view) selected if it's shown. Otherwise it resumes where
+// the calendar was left off or starts on today.
+func (mv *MainView) openCalendar(hoveredID string) error {
 	selDate := truncateToDay(time.Now())
 	showAll := false
 	if mv.cal != nil {
@@ -86,8 +101,24 @@ func (mv *MainView) toggleCalendar(g *gocui.Gui, v *gocui.View) error {
 	if err := mv.loadCalendar(); err != nil {
 		return err
 	}
+	if r, ok := mv.cal.reminders[hoveredID]; ok && hoveredID != "" {
+		if date, err := time.ParseInLocation(calendarDateFormat, r.date, time.Local); err == nil && mv.cal.isShown(r) {
+			mv.cal.selDate = date
+			mv.cal.selectReminder(r)
+		}
+	}
 	mv.MainViewMode = MainViewModeCalendar
 	return nil
+}
+
+// isShown reports whether the reminder is listed on its day
+func (cal *calendarState) isShown(r *calReminder) bool {
+	for _, other := range cal.byDate[r.date] {
+		if other.id == r.id {
+			return true
+		}
+	}
+	return false
 }
 
 func (mv *MainView) exitCalendar(g *gocui.Gui) error {
@@ -541,6 +572,12 @@ func (mv *MainView) calendarMoveReminder(days int) func(g *gocui.Gui, v *gocui.V
 		if err != nil {
 			return err
 		}
+		if newDate.After(truncateToDay(time.Now())) {
+			// A reminder moved past today is no longer for today
+			if err := mv.removeReminderFromDayPlan(r.id); err != nil {
+				return err
+			}
+		}
 		r.date = newDateStr
 		r.attrs["TargetDate"] = newVal
 		cal.index()
@@ -548,6 +585,39 @@ func (mv *MainView) calendarMoveReminder(days int) func(g *gocui.Gui, v *gocui.V
 		cal.selectReminder(r)
 		return nil
 	}
+}
+
+// removeReminderFromDayPlan sets the reminder's Active field to Later by removing it
+// from the current day plan (if it's there)
+func (mv *MainView) removeReminderFromDayPlan(id string) error {
+	dayPlanPK, err := mv.queryDayPlanPK()
+	if err != nil || dayPlanPK == "" {
+		return err
+	}
+	dayPlanArg0 := fmt.Sprintf("tasks %s", dayPlanPK)
+	resp, err := mv.dbms.ListRows(ctx, &jqlpb.ListRowsRequest{
+		Table: timedb.TableAssertions,
+		Conditions: []*jqlpb.Condition{{
+			Requires: []*jqlpb.Filter{
+				{Column: timedb.FieldArg0, Match: &jqlpb.Filter_EqualMatch{&jqlpb.EqualMatch{Value: dayPlanArg0}}},
+				{Column: timedb.FieldRelation, Match: &jqlpb.Filter_EqualMatch{&jqlpb.EqualMatch{Value: ".Entry"}}},
+				{Column: timedb.FieldArg1, Match: &jqlpb.Filter_EqualMatch{&jqlpb.EqualMatch{Value: fmt.Sprintf("@{vt.reminders %s}", id)}}},
+			},
+		}},
+	})
+	if err != nil {
+		return err
+	}
+	for _, row := range resp.Rows {
+		_, err := mv.dbms.DeleteRow(ctx, &jqlpb.DeleteRowRequest{
+			Table: timedb.TableAssertions,
+			Pk:    row.Entries[api.GetPrimary(resp.Columns)].Formatted,
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (mv *MainView) calendarOpenDetail(g *gocui.Gui, v *gocui.View) error {

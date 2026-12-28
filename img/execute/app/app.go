@@ -271,10 +271,51 @@ func (t *Tool) Bind(g *gocui.Gui) error {
 		return err
 	}
 
+	goToForm := func(g *gocui.Gui, v *gocui.View) error {
+		if mv.MainViewMode != ui.MainViewModeListBar && !mv.InCalendar() {
+			mv.Edit(v, gocui.Key(0), '<', gocui.ModNone)
+			return nil
+		}
+		taskPK, err := mv.ResolveSelectedPK(g)
+		if err != nil {
+			return err
+		}
+		req := &jqlpb.ListRowsRequest{
+			Table: "vt.form",
+			Conditions: []*jqlpb.Condition{
+				{
+					Requires: []*jqlpb.Filter{
+						{
+							Column: "-> Item",
+							Match: &jqlpb.Filter_EqualMatch{EqualMatch: &jqlpb.EqualMatch{
+								Value: fmt.Sprintf("%s %s", timedb.TableTasks, taskPK),
+							}},
+						},
+					},
+				},
+			},
+		}
+		data, err := proto.Marshal(req)
+		if err != nil {
+			return err
+		}
+		cfg.Table = ""
+		cfg.Query = base64.StdEncoding.EncodeToString(data)
+		return cfg.SwitchTool("jql", "")
+	}
+	err = g.SetKeybinding("", '<', gocui.ModNone, goToForm)
+	if err != nil {
+		return err
+	}
+
 	goToReview := func(g *gocui.Gui, v *gocui.View) error {
 		if mv.MainViewMode != ui.MainViewModeListBar {
 			mv.Edit(v, gocui.Key(0), 'R', gocui.ModNone)
 			return nil
+		}
+		skillset, err := mv.SelectedPracticeSkillset(g)
+		if err != nil {
+			return err
 		}
 		req := &jqlpb.ListRowsRequest{
 			Table:   "vt.review",
@@ -284,7 +325,7 @@ func (t *Tool) Bind(g *gocui.Gui) error {
 				Groupings: []*jqlpb.RequestedGrouping{
 					{Field: "A Class", Selected: "Stat"},
 					{Field: "By", Selected: "Action"},
-					{Field: "A Skillset"},
+					{Field: "A Skillset", Selected: skillset},
 				},
 			},
 		}
@@ -298,6 +339,34 @@ func (t *Tool) Bind(g *gocui.Gui) error {
 		return cfg.SwitchTool("jql", "")
 	}
 	err = g.SetKeybinding("", 'R', gocui.ModNone, goToReview)
+	if err != nil {
+		return err
+	}
+
+	goToGoalsReview := func(g *gocui.Gui, v *gocui.View) error {
+		if mv.MainViewMode != ui.MainViewModeListBar {
+			mv.Edit(v, gocui.Key(0), 'r', gocui.ModNone)
+			return nil
+		}
+		req := &jqlpb.ListRowsRequest{
+			Table:   "vt.review",
+			OrderBy: "Z %",
+			Dec:     true,
+			GroupBy: &jqlpb.GroupBy{
+				Groupings: []*jqlpb.RequestedGrouping{
+					{Field: "A Class", Selected: "Goal"},
+				},
+			},
+		}
+		data, err := proto.Marshal(req)
+		if err != nil {
+			return err
+		}
+		cfg.Table = ""
+		cfg.Query = base64.StdEncoding.EncodeToString(data)
+		return cfg.SwitchTool("jql", "")
+	}
+	err = g.SetKeybinding("", 'r', gocui.ModNone, goToGoalsReview)
 	if err != nil {
 		return err
 	}

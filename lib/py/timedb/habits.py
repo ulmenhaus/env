@@ -4,8 +4,9 @@ indirect whose children are the habit's individual occurrences."""
 import collections
 import datetime
 
-from jql import jql_pb2
+from jql import jql_pb2, macro
 from timedb import client_utils, schema
+from timedb.pks import pk_for_assertion, pk_for_task
 
 REGULARITY = "regularity"
 _DATE_FORMAT = "%d %b %Y"
@@ -129,3 +130,143 @@ def habit_name(habit_pk):
     my morning meditation" for "Do my morning meditation with regularity,
     freq=1, span=day (Quarter of 01 Jan 2026)\""""
     return habit_pk.split(f" with {REGULARITY}", 1)[0]
+
+
+def parse_possible_timedb_ref(val):
+    """The pk of a noun reference (e.g. "@{nouns X}" -> "X") or val itself if
+    it isn't one"""
+    return val.split("@{nouns ")[1].split("}")[0] if val.startswith(
+        "@{nouns ") else val
+
+
+def parse_noun_ref(val):
+    """The pk of a noun reference or "" if val isn't one"""
+    return val.split("@{nouns ")[1].split("}")[0] if val.startswith(
+        "@{nouns ") else ''
+
+
+def query_track_habits_task(client):
+    """The (pk, span, start) of the habitual "Track my habits" task that
+    templated habits are created under"""
+    resp = client.ListRows(jql_pb2.ListRowsRequest(
+        table=schema.Tables.Tasks,
+        conditions=[jql_pb2.Condition(requires=[
+            jql_pb2.Filter(column=schema.Fields.Action, equal_match=jql_pb2.EqualMatch(value='Track')),
+            jql_pb2.Filter(column=schema.Fields.Direct, equal_match=jql_pb2.EqualMatch(value='my habits')),
+            jql_pb2.Filter(column=schema.Fields.Status, equal_match=jql_pb2.EqualMatch(value=schema.Values.StatusHabitual)),
+        ])],
+    ))
+    if not resp.rows:
+        raise ValueError("Track my habits task not found")
+    if len(resp.rows) > 1:
+        raise ValueError(
+            f"Expected exactly 1 habitual Track my habits task but found {len(resp.rows)}")
+    primary, cmap = client_utils.list_rows_meta(resp)
+    row = resp.rows[0]
+    return (
+        row.entries[primary].formatted,
+        row.entries[cmap['Param~Span']].formatted,
+        row.entries[cmap[schema.Fields.ParamStart]].formatted,
+    )
+
+
+def _write_assertion(client, relation, arg0, arg1, order=0):
+    assn = {
+        schema.Fields.Relation: relation,
+        schema.Fields.Arg0: arg0,
+        schema.Fields.Arg1: arg1,
+        schema.Fields.Order: str(order),
+    }
+    client.WriteRow(jql_pb2.WriteRowRequest(
+        table=schema.Tables.Assertions,
+        pk=pk_for_assertion(assn),
+        fields=assn,
+        insert_only=True,
+    ))
+
+
+def add_templated_habits(client, template_parent_pk, track_pk, track_span,
+                         track_start, actions=None):
+    """Creates a habitual task under the track task (track_pk, whose span and
+    start the habits share) for each active habit template: each child noun of
+    template_parent_pk whose HabitStatus is Active, with the habit's action,
+    direct, and parameters given by its HabitAction, HabitDirect, and
+    HabitParameters attributes.
+
+    Each new habit gets a .Template referencing its template noun and copies
+    of the template's .Domain (from HabitDomain), .DayPlanOrder, and
+    .DayPlanGroup. A template's .GroupUnder (referencing another template) is
+    translated into a .GroupUnder referencing that template's new habit when
+    both are created here.
+
+    Returns the pk of the new habit for each template noun's pk."""
+    children_resp = client.ListRows(jql_pb2.ListRowsRequest(
+        table=schema.Tables.Nouns,
+        conditions=[jql_pb2.Condition(requires=[
+            jql_pb2.Filter(column=schema.Fields.Parent, equal_match=jql_pb2.EqualMatch(value=template_parent_pk)),
+        ])],
+    ))
+    children_primary, _ = client_utils.list_rows_meta(children_resp)
+    child_pks = [row.entries[children_primary].formatted for row in children_resp.rows]
+    if not child_pks:
+        return {}
+
+    fields, _ = client_utils.get_fields_for_items_by_pk(client, schema.Tables.Nouns, child_pks)
+
+    if actions is None:
+        resp = client.ListRows(jql_pb2.ListRowsRequest(table=schema.Tables.Actions))
+        actions = macro.protos_to_dict(resp.columns, resp.rows)
+
+    noun_pk_to_task_pk = {}
+    group_under_refs = {}
+
+    for child_pk, child_fields in fields.items():
+        if (child_fields.get('HabitStatus') or [''])[0] != 'Active':
+            continue
+        action = (child_fields.get('HabitAction') or [''])[0]
+        direct = parse_possible_timedb_ref((child_fields.get('HabitDirect') or [''])[0])
+        parameters = (child_fields.get('HabitParameters') or [''])[0]
+        habit_domain = (child_fields.get('HabitDomain') or [''])[0]
+        if not action:
+            continue
+        new_task = {
+            schema.Fields.Action: action,
+            schema.Fields.Direct: direct,
+            schema.Fields.Indirect: REGULARITY,
+            schema.Fields.Parameters: parameters,
+            'Param~Span': track_span,
+            schema.Fields.ParamStart: track_start,
+            schema.Fields.PrimaryGoal: track_pk,
+            schema.Fields.Status: schema.Values.StatusHabitual,
+        }
+        new_pk = pk_for_task(new_task, actions)
+        client.WriteRow(jql_pb2.WriteRowRequest(
+            table=schema.Tables.Tasks,
+            pk=new_pk,
+            fields=new_task,
+            insert_only=True,
+        ))
+        noun_pk_to_task_pk[child_pk] = new_pk
+        group_under_noun_pk = parse_noun_ref((child_fields.get('GroupUnder') or [''])[0])
+        if group_under_noun_pk:
+            group_under_refs[child_pk] = group_under_noun_pk
+        _write_assertion(client, '.Template', f"tasks {new_pk}", f"@{{nouns {child_pk}}}")
+        if habit_domain:
+            _write_assertion(client, '.Domain', f"tasks {new_pk}", habit_domain)
+        for attr in ('DayPlanOrder', 'DayPlanGroup'):
+            for i, val in enumerate(child_fields.get(attr) or []):
+                if val:
+                    _write_assertion(client, f'.{attr}', f"tasks {new_pk}", val, order=i)
+
+    # Second pass: translate each child's noun-level .GroupUnder (pointing at another
+    # habit template noun) into a task-level .GroupUnder pointing at that noun's newly
+    # created habit task. Only resolvable when the parent noun was also processed in this
+    # run -- if it wasn't Active, or isn't a sibling under the same parent noun, the
+    # grouping is skipped rather than issuing an extra lookup.
+    for child_pk, parent_noun_pk in group_under_refs.items():
+        parent_task_pk = noun_pk_to_task_pk.get(parent_noun_pk)
+        if not parent_task_pk:
+            continue
+        child_task_pk = noun_pk_to_task_pk[child_pk]
+        _write_assertion(client, '.GroupUnder', f"tasks {child_task_pk}", f"@{{tasks {parent_task_pk}}}")
+    return noun_pk_to_task_pk

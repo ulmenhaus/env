@@ -2731,7 +2731,28 @@ func (mv *MainView) queryGroupUnder(taskPKs []string) (*jqlpb.ListRowsResponse, 
 }
 
 func (mv *MainView) queryDayPlan() (*jqlpb.Row, error) {
-	resp, err := mv.dbms.ListRows(ctx, &jqlpb.ListRowsRequest{
+	resp, err := mv.queryDayPlans()
+	if err != nil {
+		return nil, err
+	}
+	if len(resp.Rows) == 0 {
+		return nil, nil
+	}
+	return resp.Rows[0], nil
+}
+
+// queryDayPlanPK returns the pk of the current day plan or "" if there is none
+func (mv *MainView) queryDayPlanPK() (string, error) {
+	resp, err := mv.queryDayPlans()
+	if err != nil || len(resp.Rows) == 0 {
+		return "", err
+	}
+	return resp.Rows[0].Entries[api.GetPrimary(resp.Columns)].Formatted, nil
+}
+
+// queryDayPlans returns the active day plans, latest first
+func (mv *MainView) queryDayPlans() (*jqlpb.ListRowsResponse, error) {
+	return mv.dbms.ListRows(ctx, &jqlpb.ListRowsRequest{
 		Table: timedb.TableTasks,
 		Conditions: []*jqlpb.Condition{
 			{
@@ -2758,14 +2779,6 @@ func (mv *MainView) queryDayPlan() (*jqlpb.Row, error) {
 		OrderBy: timedb.FieldStart,
 		Dec:     true,
 	})
-
-	if err != nil {
-		return nil, err
-	}
-	if len(resp.Rows) == 0 {
-		return nil, nil
-	}
-	return resp.Rows[0], nil
 }
 
 func (mv *MainView) queryYesterday() (*jqlpb.Row, error) {
@@ -4251,6 +4264,31 @@ func (mv *MainView) deleteDayPlan(g *gocui.Gui, v *gocui.View) error {
 		return err
 	}
 	return mv.refreshView(g)
+}
+
+// SelectedPracticeSkillset returns the skillset (the direct object) of the task under the
+// cursor in the today view if it's a Practice task and "" otherwise
+func (mv *MainView) SelectedPracticeSkillset(g *gocui.Gui) (string, error) {
+	if mv.span != timedb.Today || mv.InCalendar() {
+		return "", nil
+	}
+	taskPK, err := mv.ResolveSelectedPK(g)
+	if err != nil || taskPK == "" {
+		// e.g. nothing is selected, in which case there's no skillset to select
+		return "", nil
+	}
+	resp, err := mv.dbms.GetRow(ctx, &jqlpb.GetRowRequest{
+		Table: timedb.TableTasks,
+		Pk:    taskPK,
+	})
+	if err != nil {
+		// e.g. the item is a day plan entry rather than a task
+		return "", nil
+	}
+	if resp.Row.Entries[api.IndexOfField(resp.Columns, timedb.FieldAction)].Formatted != "Practice" {
+		return "", nil
+	}
+	return resp.Row.Entries[api.IndexOfField(resp.Columns, timedb.FieldDirect)].Formatted, nil
 }
 
 type CurrentDomainInfo struct {

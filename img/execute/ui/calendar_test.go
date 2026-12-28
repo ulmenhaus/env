@@ -220,3 +220,98 @@ func TestCalendarBarLine(t *testing.T) {
 		t.Fatalf("unexpected bar %q", got)
 	}
 }
+
+func TestOpenCalendarPreselectsHoveredReminder(t *testing.T) {
+	mv := newCalendarTestView(t, map[string][3]string{
+		"a": {"2027-02-10", "alpha", "Ready"},
+		"b": {"2027-02-10", "beta", "Ready"},
+		"c": {"2027-03-01", "closed", "Done"},
+	})
+	if err := mv.openCalendar("b"); err != nil {
+		t.Fatal(err)
+	}
+	if got := mv.cal.selDateStr(); got != "2027-02-10" {
+		t.Fatalf("selected date %s", got)
+	}
+	if r := mv.cal.selectedReminder(); r == nil || r.id != "b" {
+		t.Fatalf("unexpected selection %+v", r)
+	}
+
+	// A hidden (closed) reminder can't be selected so the calendar resumes where it was
+	if err := mv.openCalendar("c"); err != nil {
+		t.Fatal(err)
+	}
+	if got := mv.cal.selDateStr(); got != "2027-02-10" {
+		t.Fatalf("selected date %s", got)
+	}
+
+	// Without a hovered reminder the calendar resumes where it was
+	if err := mv.openCalendar(""); err != nil {
+		t.Fatal(err)
+	}
+	if got := mv.cal.selDateStr(); got != "2027-02-10" {
+		t.Fatalf("selected date %s", got)
+	}
+}
+
+func TestCalendarMoveReminderPastTodayRemovesItFromDayPlan(t *testing.T) {
+	mv := newCalendarTestView(t, map[string][3]string{
+		"past":   {"2000-01-01", "old", "Ready"},
+		"future": {"2099-01-01", "later", "Ready"},
+	})
+	today := time.Now().Format("02 Jan 2006")
+	planPK := fmt.Sprintf("Plan for today (%s)", today)
+	writes := []*jqlpb.WriteRowRequest{
+		{Table: timedb.TableTasks, Pk: planPK, Fields: map[string]string{
+			timedb.FieldAction: "Plan", timedb.FieldDirect: "today", timedb.FieldSpan: "Day",
+			timedb.FieldStatus: "Active", timedb.FieldStart: today,
+		}},
+	}
+	for _, id := range []string{"past", "future"} {
+		writes = append(writes, &jqlpb.WriteRowRequest{Table: timedb.TableAssertions, Pk: "entry " + id, Fields: map[string]string{
+			timedb.FieldRelation: ".Entry", timedb.FieldArg0: "tasks " + planPK,
+			timedb.FieldArg1: fmt.Sprintf("@{vt.reminders %s}", id), timedb.FieldOrder: "0",
+		}})
+	}
+	for _, w := range writes {
+		if _, err := mv.dbms.WriteRow(ctx, w); err != nil {
+			t.Fatal(err)
+		}
+	}
+	entries := func() map[string]bool {
+		resp, err := mv.dbms.ListRows(ctx, &jqlpb.ListRowsRequest{
+			Table: timedb.TableAssertions,
+			Conditions: []*jqlpb.Condition{{Requires: []*jqlpb.Filter{
+				{Column: timedb.FieldRelation, Match: &jqlpb.Filter_EqualMatch{EqualMatch: &jqlpb.EqualMatch{Value: ".Entry"}}},
+				{Column: timedb.FieldArg0, Match: &jqlpb.Filter_EqualMatch{EqualMatch: &jqlpb.EqualMatch{Value: "tasks " + planPK}}},
+			}}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := map[string]bool{}
+		for _, row := range resp.Rows {
+			got[row.Entries[api.IndexOfField(resp.Columns, timedb.FieldArg1)].Formatted] = true
+		}
+		return got
+	}
+	move := func(id string, days int) {
+		t.Helper()
+		mv.cal.selDate, _ = time.ParseInLocation(calendarDateFormat, mv.cal.reminders[id].date, time.Local)
+		mv.cal.selectReminder(mv.cal.reminders[id])
+		if err := mv.calendarMoveReminder(days)(nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Moving within the past keeps the reminder on today's plan
+	move("past", 1)
+	if !entries()["@{vt.reminders past}"] {
+		t.Fatalf("reminder moved within the past was removed from the day plan")
+	}
+	// Moving past today removes it
+	move("future", 1)
+	if got := entries(); got["@{vt.reminders future}"] || !got["@{vt.reminders past}"] {
+		t.Fatalf("unexpected day plan entries %v", got)
+	}
+}

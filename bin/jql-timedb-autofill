@@ -5,7 +5,7 @@ import json
 import sys
 
 from jql import jql_pb2, macro
-from timedb import cycles, schema
+from timedb import cycles, goal_cycles, schema
 from timedb.pks import pk_for_assertion, pk_for_task
 from timedb.client_utils import list_rows_meta
 
@@ -619,7 +619,16 @@ def main_v2():
             eval('{}({})'.format(task_data['Indirect'], task_data['Parameters']), locs, globs)
 
 
+def main_new_goal_cycle():
+    """Switches to a new goal cycle instead of autofilling. See
+    timedb.goal_cycles for details."""
+    with macro.macro_interface(sys.stdin, sys.stdout) as iface:
+        goal_cycles.start_new_goal_cycle(iface.get_dbms())
+
+
 def main():
+    if '--new-goal-cycle' in sys.argv:
+        return main_new_goal_cycle()
     if '--v2' in sys.argv:
         return main_v2()
     iface = json.load(sys.stdin)

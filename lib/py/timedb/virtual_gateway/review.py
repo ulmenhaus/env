@@ -47,7 +47,9 @@ class ReviewBackend(jql_pb2_grpc.JQLServicer):
         progress = goals.Progress(self.client, descendants)
         workstreams, project2progress, goal2progress = progress.calculate()
         rows.update(self._workstream_entries(progress, workstreams))
-        rows.update(self._project_and_goal_entries(project2progress, goal2progress))
+        rows.update(
+            self._project_and_goal_entries(project2progress, goal2progress,
+                                           fields))
         rows.update(self._habit_entries(descendants))
         rows.update(self._stat_entries(descendants, fields))
         return common.list_rows('vt.review', rows,
@@ -144,7 +146,8 @@ class ReviewBackend(jql_pb2_grpc.JQLServicer):
             }
         return rows
 
-    def _project_and_goal_entries(self, project2progress, goal2progress):
+    def _project_and_goal_entries(self, project2progress, goal2progress,
+                                  fields):
         entries = {}
         # TODO also display plans in this list
         for project, progress in project2progress.items():
@@ -163,6 +166,7 @@ class ReviewBackend(jql_pb2_grpc.JQLServicer):
             entries[goal_pk] = {
                 "_pk": [goal_pk],
                 "A Class": ["Goal"],
+                "A Domain": _domains(fields.get(goal_pk, {})),
                 # TODO full pk not necessary here - remove params and span
                 "Description": [f"@{{tasks {goal_pk}}}"],
                 "Progress": [str(progress.progress)],
@@ -187,6 +191,15 @@ class ReviewBackend(jql_pb2_grpc.JQLServicer):
                 ],
             }
         return entries
+
+
+def _domains(attrs):
+    """The (bare) nouns of an entry's .Domain attributes"""
+    return [
+        client_utils.parse_foreign(domain)[1]
+        if domain and client_utils.is_foreign(domain) else domain
+        for domain in attrs.get("Domain", []) if domain
+    ]
 
 
 ProgressAmount = goals.ProgressAmount
