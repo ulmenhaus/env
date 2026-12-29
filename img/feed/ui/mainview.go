@@ -69,6 +69,9 @@ type MainView struct {
 	newTaskDescription string
 	newTaskInsertionPK string
 	newTaskView        string
+	// newWorkstreamPlan is the project plan a new workstream is being created
+	// under, if the new entry prompt is for a workstream rather than an item
+	newWorkstreamPlan string
 
 	// lists holds the selection and scroll state of each list view, keyed
 	// by view name. Selection is tracked here rather than with the gocui
@@ -133,8 +136,10 @@ func (mv *MainView) renderList(view *gocui.View, items []string) error {
 }
 
 type domain struct {
-	name     string
-	project  bool
+	name    string
+	project bool
+	// plan is the pk of the project plan noun for project domains
+	plan     string
 	channels []string
 }
 
@@ -339,16 +344,22 @@ func (mv *MainView) fetchResources() error {
 			domainName = "other"
 		}
 		isProject := false
+		plan := ""
 		if description, ok := plan2description[entryName]; ok {
 			domainName = description
 			isProject = true
+			plan = entryName
 		}
 		if description, ok := plan2description[parent]; ok {
 			domainName = description
 			isProject = true
+			plan = parent
 		}
 		if _, ok := domains[domainName]; !ok {
 			domains[domainName] = &domain{name: domainName, project: isProject}
+		}
+		if plan != "" {
+			domains[domainName].plan = plan
 		}
 		domain := domains[domainName]
 		name := row.Entries[api.IndexOfField(resp.Columns, timedb.FieldIdentifier)].Formatted
@@ -740,7 +751,11 @@ func (mv *MainView) promptForNewEntry(g *gocui.Gui) error {
 	newTaskView.Editor = mv
 	g.SetCurrentView(timedb.NewTaskView)
 	newTaskView.Clear()
-	newTaskView.Write([]byte("New Task Description\n"))
+	if mv.newWorkstreamPlan != "" {
+		newTaskView.Write([]byte("New Workstream Name\n"))
+	} else {
+		newTaskView.Write([]byte("New Task Description\n"))
+	}
 	newTaskView.Write([]byte(mv.newTaskDescription))
 	return nil
 }
@@ -823,6 +838,9 @@ func (mv *MainView) SetKeyBindings(g *gocui.Gui) error {
 		if err != nil {
 			return err
 		}
+		if err := g.SetKeybinding(current, gocui.KeyEnter, gocui.ModNone, mv.setPromptForNewEntry); err != nil {
+			return err
+		}
 		if current == timedb.ResourcesView {
 			continue
 		}
@@ -848,9 +866,6 @@ func (mv *MainView) SetKeyBindings(g *gocui.Gui) error {
 		}
 		err = g.SetKeybinding(current, 'K', gocui.ModNone, mv.moveUpInPipe)
 		if err != nil {
-			return err
-		}
-		if err := g.SetKeybinding(current, gocui.KeyEnter, gocui.ModNone, mv.setPromptForNewEntry); err != nil {
 			return err
 		}
 	}
@@ -1312,7 +1327,18 @@ func (mv *MainView) domainCounts() map[string]int {
 }
 
 func (mv *MainView) setPromptForNewEntry(g *gocui.Gui, v *gocui.View) error {
+	mv.newWorkstreamPlan = ""
 	if v.Name() == timedb.ResourcesView {
+		// From the sidebar of a project plan we create a new workstream (a
+		// manual feed) in the plan
+		plan := mv.selectedPlan()
+		if plan == "" {
+			return nil
+		}
+		mv.newWorkstreamPlan = plan
+		mv.newTaskDescription = ""
+		mv.newTaskView = v.Name()
+		mv.Mode = MainViewModePromptForNewEntry
 		return nil
 	}
 	selectedPk, err := mv.GetSelectedPK(g, v)
@@ -1334,6 +1360,7 @@ func (mv *MainView) CancelNewEntryPrompt(g *gocui.Gui) (bool, error) {
 		return false, nil
 	}
 	mv.newTaskDescription = ""
+	mv.newWorkstreamPlan = ""
 	mv.Mode = MainViewModeListBar
 	err := g.DeleteView(timedb.NewTaskView)
 	if err != nil && err != gocui.ErrUnknownView {
@@ -1345,7 +1372,77 @@ func (mv *MainView) CancelNewEntryPrompt(g *gocui.Gui) (bool, error) {
 	return true, nil
 }
 
+// selectedPlan returns the pk of the project plan being viewed, if any
+func (mv *MainView) selectedPlan() string {
+	if mv.DomainSet != MainViewWorkstreamDomains {
+		return ""
+	}
+	domains := mv.renderDomains()
+	if mv.selectedDomain >= len(domains) || !domains[mv.selectedDomain].project {
+		return ""
+	}
+	return domains[mv.selectedDomain].plan
+}
+
+// insertNewWorkstream creates a manual feed with the typed name under the
+// project plan and selects it
+func (mv *MainView) insertNewWorkstream(g *gocui.Gui) error {
+	plan, description := mv.newWorkstreamPlan, strings.TrimSpace(mv.newTaskDescription)
+	mv.newWorkstreamPlan = ""
+	if description == "" {
+		return nil
+	}
+	// A noun's context is the one whose parent is the noun's parent
+	contexts, err := mv.dbms.ListRows(ctx, &jqlpb.ListRowsRequest{
+		Table: timedb.TableContexts,
+		Conditions: []*jqlpb.Condition{
+			{
+				Requires: []*jqlpb.Filter{
+					{
+						Column: timedb.FieldParent,
+						Match:  &jqlpb.Filter_EqualMatch{EqualMatch: &jqlpb.EqualMatch{Value: plan}},
+					},
+				},
+			},
+		},
+	})
+	if err != nil {
+		return err
+	}
+	entryCtx := ""
+	if len(contexts.Rows) > 0 {
+		entryCtx = contexts.Rows[0].Entries[api.GetPrimary(contexts.Columns)].Formatted
+	}
+	pk := description
+	if entryCtx != "" {
+		pk = fmt.Sprintf("[%s] %s", entryCtx, pk)
+	}
+	_, err = mv.dbms.WriteRow(ctx, &jqlpb.WriteRowRequest{
+		Table: timedb.TableNouns,
+		Pk:    pk,
+		Fields: map[string]string{
+			timedb.FieldNounDescription: description,
+			timedb.FieldContext:         entryCtx,
+			timedb.FieldParent:          plan,
+			timedb.FieldFeed:            timedb.FeedManual,
+			timedb.FieldStatus:          timedb.StatusHabitual,
+		},
+		InsertOnly: true,
+	})
+	if err != nil {
+		return err
+	}
+	if err := mv.fetchResources(); err != nil {
+		return err
+	}
+	mv.selectChannel(pk)
+	return mv.refreshView(g)
+}
+
 func (mv *MainView) insertNewTask(g *gocui.Gui) error {
+	if mv.newWorkstreamPlan != "" {
+		return mv.insertNewWorkstream(g)
+	}
 	// TODO in addition to duplicating existing task fields (to get an appropriate coordinal) it'd be good to
 	/// run the pk setter on the new item so context is guaranteed to be correct
 	toDupe, err := mv.dbms.GetRow(ctx, &jqlpb.GetRowRequest{

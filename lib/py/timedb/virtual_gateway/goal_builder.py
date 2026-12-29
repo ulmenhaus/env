@@ -4,7 +4,7 @@ timedb.goals):
 
 * goal: a task with a goal action (see
   schema.ProjectManagementValues.is_goal_action)
-* project: a noun whose Relation is Project or a task with
+* project: a noun whose Relation is Project or a noun or task with
   .Class = @{nouns Project}
 * workstream: a task referenced by a project's .Workstream (a breakdown, an
   incremental, a regularity, or any other task), or a task under the
@@ -576,8 +576,8 @@ class GoalBuilderBackend(jql_pb2_grpc.JQLServicer):
         return full_pks
 
     def _unfinished_projects(self, statuses):
-        """The full pks of the unfinished projects: project nouns and tasks
-        classed as projects"""
+        """The full pks of the unfinished projects: project nouns and nouns
+        and tasks classed as projects"""
         full_pks = []
         nouns = self._list(schema.Tables.Nouns, [
             _equal(schema.Fields.NounRelation, PROJECT_RELATION),
@@ -591,9 +591,26 @@ class GoalBuilderBackend(jql_pb2_grpc.JQLServicer):
             _equal(schema.Fields.Relation, ".Class"),
             _equal(schema.Fields.Arg1, PROJECT_CLASS),
         ])
+        classed_pks = [
+            client_utils.parse_full_pk(assn[schema.Fields.Arg0])
+            for assn in classed.values()
+        ]
+        noun_pks = [
+            pk for table, pk in classed_pks
+            if table == schema.Tables.Nouns and
+            client_utils.full_pk(table, pk) not in statuses
+        ]
+        if noun_pks:
+            classed_nouns = self._list(schema.Tables.Nouns, [
+                _in(schema.Fields.Identifier, noun_pks),
+                _in(schema.Fields.Status, schema.active_statuses()),
+            ])
+            for pk, noun in classed_nouns.items():
+                full_pk = client_utils.full_pk(schema.Tables.Nouns, pk)
+                statuses[full_pk] = noun[schema.Fields.Status]
+                full_pks.append(full_pk)
         task_pks = [
-            pk for table, pk in (client_utils.parse_full_pk(assn[schema.Fields.Arg0])
-                                 for assn in classed.values())
+            pk for table, pk in classed_pks
             if table == schema.Tables.Tasks
         ]
         if task_pks:

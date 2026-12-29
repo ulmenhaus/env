@@ -171,6 +171,9 @@ func (c *client) activate(target *slot, req cli.SwitchRequest) error {
 	// Setting the manager removes all of the previous tool's views and keybindings
 	c.g.SetManagerFunc(c.layout)
 	c.g.Cursor = false
+	// Tools opt in to frame highlighting of the focused view in Bind
+	c.g.Highlight = false
+	c.g.SelFgColor = gocui.ColorDefault
 	restore := false
 	if target.tool == nil {
 		t, err := target.init(req)

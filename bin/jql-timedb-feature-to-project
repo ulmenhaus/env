@@ -1,0 +1,30 @@
+#! /usr/local/bin/python3
+"""
+For jql time management schema
+
+* takes the currently selected noun, a feature (e.g. "framework for x")
+* turns it into a project for adding the feature: renames it to "Addition of
+  framework for x" (updating references to it), classes it as a project and
+  gives it a project plan and an "Extend <parent> with <feature>" goal
+* creates a habitual noun for the feature itself
+
+It's idempotent, see timedb.features for details.
+"""
+
+import sys
+
+from jql import macro
+from timedb import features, schema
+
+
+def main():
+    with macro.macro_interface(sys.stdin, sys.stdout) as iface:
+        table, pk = iface.get_primary_selection()
+        if table != schema.Tables.Nouns:
+            raise ValueError("Must select a noun to turn into a project",
+                             table)
+        features.feature_to_project(iface.get_dbms(), pk)
+
+
+if __name__ == "__main__":
+    main()

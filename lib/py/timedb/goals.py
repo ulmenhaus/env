@@ -3,7 +3,7 @@
 Something is a project if it's either
 
 * a noun whose Relation is Project
-* a task with a .Class of @{nouns Project}
+* a noun or task with a .Class of @{nouns Project}
 
 A project's .ProjectPlan assertions reference its project plans (nouns),
 each progressing with each finished child noun of the plan's workstreams
@@ -223,13 +223,23 @@ class Progress(object):
             row[schema.Fields.Status]
             for pk, row in noun_projects.items()
         }
+        classed_nouns = []
         for assn in self._list(schema.Tables.Assertions, [
                 _equal(schema.Fields.Relation, ".Class"),
                 _equal(schema.Fields.Arg1, PROJECT_CLASS),
         ]).values():
             arg0 = assn[schema.Fields.Arg0]
-            if client_utils.parse_full_pk(arg0)[0] == schema.Tables.Tasks:
+            table, pk = client_utils.parse_full_pk(arg0)
+            if table == schema.Tables.Tasks:
                 project_statuses.setdefault(arg0, None)
+            elif table == schema.Tables.Nouns:
+                classed_nouns.append(pk)
+        if classed_nouns:
+            for pk, row in self._list(schema.Tables.Nouns, [
+                    _in(schema.Fields.Identifier, classed_nouns),
+            ]).items():
+                project_statuses[client_utils.full_pk(
+                    schema.Tables.Nouns, pk)] = row[schema.Fields.Status]
         self.project_workstreams = {project: [] for project in project_statuses}
         self.project_goals = {project: [] for project in project_statuses}
         self._cycle_projects = {
