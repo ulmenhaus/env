@@ -57,10 +57,10 @@ func (t *Tool) persist() error {
 func (t *Tool) Bind(g *gocui.Gui) error {
 	mv, cfg := t.mv, t.cfg
 	g.InputEsc = true
-	// Draw the frame of the focused pane in a distinct color so it's obvious
+	// Draw the frame of the focused pane in reverse video so it's obvious
 	// which of the panes keystrokes go to
 	g.Highlight = true
-	g.SelFgColor = gocui.ColorGreen | gocui.AttrBold
+	g.SelFgColor = gocui.ColorDefault | gocui.AttrReverse
 
 	if err := mv.SetKeyBindings(g); err != nil {
 		return err

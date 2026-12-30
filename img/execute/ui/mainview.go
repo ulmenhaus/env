@@ -29,6 +29,8 @@ const (
 	MainViewModeQueryingForPlansSubset
 	MainViewModeQueryingForNounNextState
 	MainViewModeCalendar
+	MainViewModePinResult
+	MainViewModeQueryingForActivityDirect
 )
 
 const (
@@ -142,8 +144,20 @@ type MainView struct {
 	today            []DayItem
 	today2item       map[string]DayItemMeta // keyed by reminderArg0
 	ix2item          map[int]DayItem
-	reminderCache    map[string]*reminderInfo   // reminderArg0 → info
-	groupUnderCache  map[string]*groupUnderInfo // taskPK → .GroupUnder override info, for tasks in today's view
+	reminderCache    map[string]*reminderInfo // reminderArg0 → info
+	// pinResult is the outcome of pinning a reminder's position shown in
+	// MainViewModePinResult, and pinReturnView the view to return to after
+	pinResult     string
+	pinReturnView string
+	// activityTemplate is the template a task is being created from, with
+	// the Direct typed so far (see startActivityTemplate)
+	activityTemplate   *activityTemplate
+	activityDirect     string
+	activityReturnView string
+	// activityInsertAfterPK is the day plan entry the new task's reminder
+	// goes after
+	activityInsertAfterPK string
+	groupUnderCache       map[string]*groupUnderInfo // taskPK → .GroupUnder override info, for tasks in today's view
 
 	// ancestorParentCache memoizes treeTasks' resolved parent taskPK (via
 	// .GroupUnder or Primary Goal) for tasks reached only by walking the
@@ -236,6 +250,10 @@ type reminderToPlace struct {
 	checkText    string
 	dayPlanGroup string
 	dayPlanOrder int
+	// miscAnchor is set when the task's habit has .DayPlanMisc = yes, so
+	// that miscellaneous placements (those without a dayPlanGroup) go right
+	// after it (see computeEntrySequence)
+	miscAnchor bool
 }
 
 // placedReminder identifies an existing reminder resolved by resolveReminderPlacements,
@@ -322,6 +340,9 @@ func (mv *MainView) Edit(v *gocui.View, key gocui.Key, ch rune, mod gocui.Modifi
 	} else if mv.MainViewMode == MainViewModeQueryingForNewPlan {
 		mv.editNewPlan(v, key, ch, mod)
 		return
+	} else if mv.MainViewMode == MainViewModeQueryingForActivityDirect {
+		mv.editActivityDirect(v, key, ch, mod)
+		return
 	}
 }
 
@@ -389,6 +410,10 @@ func (mv *MainView) Layout(g *gocui.Gui) error {
 		return mv.queryForNounNextStateLayout(g)
 	} else if mv.MainViewMode == MainViewModeCalendar {
 		return mv.calendarLayout(g)
+	} else if mv.MainViewMode == MainViewModePinResult {
+		return mv.pinResultLayout(g)
+	} else if mv.MainViewMode == MainViewModeQueryingForActivityDirect {
+		return mv.activityDirectLayout(g)
 	} else {
 		return mv.listTasksLayout(g)
 	}
@@ -415,6 +440,12 @@ func (mv *MainView) createNewPlanFromInput(g *gocui.Gui, v *gocui.View) error {
 func (mv *MainView) CancelPrompt(g *gocui.Gui) (bool, error) {
 	if mv.InCalendar() && mv.cal.detailOpen {
 		return true, mv.calendarCloseDetail(g, nil)
+	}
+	if mv.MainViewMode == MainViewModePinResult {
+		return true, mv.closePinResult(g, nil)
+	}
+	if mv.MainViewMode == MainViewModeQueryingForActivityDirect {
+		return true, mv.closeActivityDirect(g)
 	}
 	if mv.MainViewMode == MainViewModeQueryingForTask {
 		mv.topicQ = ""
@@ -1061,8 +1092,24 @@ func (mv *MainView) SetKeyBindings(g *gocui.Gui) error {
 	if err != nil {
 		return err
 	}
-	err = g.SetKeybinding(timedb.TasksView, 's', gocui.ModNone, mv.substituteTaskWithPrompt)
+	err = g.SetKeybinding(timedb.TasksView, 's', gocui.ModNone, mv.pinPosition)
 	if err != nil {
+		return err
+	}
+	err = g.SetKeybinding(timedb.PinResultView, gocui.KeyEnter, gocui.ModNone, mv.closePinResult)
+	if err != nil {
+		return err
+	}
+	// Activity templates: 1-9 by number, with T as a shortcut for 1
+	for number := '1'; number <= '9'; number++ {
+		if err := g.SetKeybinding(timedb.TasksView, number, gocui.ModNone, mv.startActivityTemplate(string(number))); err != nil {
+			return err
+		}
+	}
+	if err := g.SetKeybinding(timedb.TasksView, 'T', gocui.ModNone, mv.startActivityTemplate("1")); err != nil {
+		return err
+	}
+	if err := g.SetKeybinding(timedb.ActivityDirectView, gocui.KeyEnter, gocui.ModNone, mv.createActivityFromInput); err != nil {
 		return err
 	}
 	if err := g.SetKeybinding(timedb.QueryTasksView, gocui.KeyEnter, gocui.ModNone, mv.selectQueryItem); err != nil {
@@ -3321,28 +3368,9 @@ func (mv *MainView) addDueRemindersToDay(dayPlanPK string, entries []dayPlanEntr
 	}
 
 	// Resolve task PKs for each due reminder so we can look up habit placement metadata.
-	arg0s := make([]string, len(toAdd))
-	for i, id := range toAdd {
-		arg0s[i] = fmt.Sprintf("vt.reminders %s", id)
-	}
-	taskResp, err := mv.dbms.ListRows(ctx, &jqlpb.ListRowsRequest{
-		Table: timedb.TableAssertions,
-		Conditions: []*jqlpb.Condition{{
-			Requires: []*jqlpb.Filter{
-				{Column: timedb.FieldArg0, Match: &jqlpb.Filter_InMatch{&jqlpb.InMatch{Values: arg0s}}},
-				{Column: timedb.FieldRelation, Match: &jqlpb.Filter_EqualMatch{&jqlpb.EqualMatch{Value: ".Task"}}},
-			},
-		}},
-	})
+	taskByBareID, err := mv.reminderTasks(toAdd)
 	if err != nil {
 		return err
-	}
-	taskByBareID := map[string]string{}
-	for _, row := range taskResp.Rows {
-		arg0 := row.Entries[api.IndexOfField(taskResp.Columns, timedb.FieldArg0)].Formatted
-		arg1 := row.Entries[api.IndexOfField(taskResp.Columns, timedb.FieldArg1)].Formatted
-		_, taskPK := api.ParseForeignKey(arg1)
-		taskByBareID[strings.TrimPrefix(arg0, "vt.reminders ")] = taskPK
 	}
 
 	placements := make([]reminderToPlace, len(toAdd))
@@ -3372,7 +3400,11 @@ func (mv *MainView) addDueRemindersToDay(dayPlanPK string, entries []dayPlanEntr
 		}
 	}
 
-	orderChanges, reminderOrders := computeEntrySequence(entries, placements)
+	miscEntry, err := mv.markMiscAnchors(entries, placements)
+	if err != nil {
+		return err
+	}
+	orderChanges, reminderOrders := computeEntrySequence(entries, placements, miscEntry)
 	if err := mv.applyOrderUpdates(orderChanges); err != nil {
 		return err
 	}
@@ -3606,11 +3638,14 @@ func (mv *MainView) fetchHabitPlacementMeta(taskPKs []string) (map[string]habitP
 }
 
 // computeEntrySequence builds the desired final ordering for existing entries and new
-// reminders. Each placement is anchored after the existing entry whose arg1 matches its
-// DayPlanGroup (or after the 0th entry if none matches). Placements sharing the same
-// anchor are sorted by DayPlanOrder. Returns a map of existing entry pk → new order
+// reminders. Each placement with a DayPlanGroup is anchored after the existing entry
+// whose arg1 matches it (or after the 0th entry if none matches). Placements sharing the
+// same anchor are sorted by DayPlanOrder. Miscellaneous placements (those without a
+// DayPlanGroup) go right after the misc anchor: the existing entry at miscEntry (when
+// it's not -1) or else the first placement marked as miscAnchor, falling back to after
+// the 0th entry when there's neither. Returns a map of existing entry pk → new order
 // (only changed entries) and a slice of assigned orders parallel to placements.
-func computeEntrySequence(entries []dayPlanEntry, placements []reminderToPlace) (map[string]int, []int) {
+func computeEntrySequence(entries []dayPlanEntry, placements []reminderToPlace, miscEntry int) (map[string]int, []int) {
 	reminderOrders := make([]int, len(placements))
 	orderChanges := map[string]int{}
 	if len(entries) == 0 {
@@ -3623,24 +3658,41 @@ func computeEntrySequence(entries []dayPlanEntry, placements []reminderToPlace) 
 	for i, e := range entries {
 		textToIdx[e.arg1] = i
 	}
+	if miscEntry >= len(entries) {
+		miscEntry = -1
+	}
+	miscPlacement := -1
+	if miscEntry == -1 {
+		for i, p := range placements {
+			if p.miscAnchor {
+				miscPlacement = i
+				break
+			}
+		}
+	}
 	type anchoredPlacement struct {
 		idx          int
 		anchor       int
 		dayPlanOrder int
 	}
-	anchored := make([]anchoredPlacement, len(placements))
+	byAnchor := map[int][]anchoredPlacement{}
+	// the miscellaneous placements to go right after the misc anchor placement
+	var afterMiscPlacement []int
 	for i, p := range placements {
 		anchor := 0
 		if p.dayPlanGroup != "" {
 			if idx, ok := textToIdx[p.dayPlanGroup]; ok {
 				anchor = idx
 			}
+		} else if !p.miscAnchor {
+			if miscEntry != -1 {
+				anchor = miscEntry
+			} else if miscPlacement != -1 {
+				afterMiscPlacement = append(afterMiscPlacement, i)
+				continue
+			}
 		}
-		anchored[i] = anchoredPlacement{i, anchor, p.dayPlanOrder}
-	}
-	byAnchor := map[int][]anchoredPlacement{}
-	for _, ap := range anchored {
-		byAnchor[ap.anchor] = append(byAnchor[ap.anchor], ap)
+		byAnchor[anchor] = append(byAnchor[anchor], anchoredPlacement{i, anchor, p.dayPlanOrder})
 	}
 	for anchor := range byAnchor {
 		sort.SliceStable(byAnchor[anchor], func(i, j int) bool {
@@ -3656,6 +3708,12 @@ func computeEntrySequence(entries []dayPlanEntry, placements []reminderToPlace) 
 		for _, ap := range byAnchor[i] {
 			reminderOrders[ap.idx] = newOrder
 			newOrder++
+			if ap.idx == miscPlacement {
+				for _, idx := range afterMiscPlacement {
+					reminderOrders[idx] = newOrder
+					newOrder++
+				}
+			}
 		}
 	}
 	return orderChanges, reminderOrders

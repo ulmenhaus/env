@@ -194,8 +194,8 @@ def add_templated_habits(client, template_parent_pk, track_pk, track_span,
     HabitParameters attributes.
 
     Each new habit gets a .Template referencing its template noun and copies
-    of the template's .Domain (from HabitDomain), .DayPlanOrder, and
-    .DayPlanGroup. A template's .GroupUnder (referencing another template) is
+    of the template's .Domain (from HabitDomain), .DayPlanOrder,
+    .DayPlanGroup, and .DayPlanMisc. A template's .GroupUnder (referencing another template) is
     translated into a .GroupUnder referencing that template's new habit when
     both are created here.
 
@@ -253,7 +253,7 @@ def add_templated_habits(client, template_parent_pk, track_pk, track_span,
         _write_assertion(client, '.Template', f"tasks {new_pk}", f"@{{nouns {child_pk}}}")
         if habit_domain:
             _write_assertion(client, '.Domain', f"tasks {new_pk}", habit_domain)
-        for attr in ('DayPlanOrder', 'DayPlanGroup'):
+        for attr in ('DayPlanOrder', 'DayPlanGroup', 'DayPlanMisc'):
             for i, val in enumerate(child_fields.get(attr) or []):
                 if val:
                     _write_assertion(client, f'.{attr}', f"tasks {new_pk}", val, order=i)
