@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"time"
 
 	"github.com/jroimartin/gocui"
 	"github.com/ulmenhaus/env/img/execute/ui"
@@ -225,6 +226,69 @@ func (t *Tool) Bind(g *gocui.Gui) error {
 		return cfg.SwitchTool("jql", "")
 	}
 	err = g.SetKeybinding("", ',', gocui.ModNone, goToRelatives)
+	if err != nil {
+		return err
+	}
+
+	// goToRecentActivities shows the past week's activities: the children
+	// of the "Track my life events & practices" task, other than personal
+	// development, by skillset and most recent first
+	goToRecentActivities := func(g *gocui.Gui, v *gocui.View) error {
+		if mv.MainViewMode != ui.MainViewModeListBar {
+			mv.Edit(v, gocui.Key(0), 'o', gocui.ModNone)
+			return nil
+		}
+		lifeEvents, err := mv.LifeEventsTask()
+		if err != nil {
+			return err
+		}
+		weekAgo := time.Now().AddDate(0, 0, -7).Format("2006-01-02")
+		req := &jqlpb.ListRowsRequest{
+			Table: "vt.relatives",
+			Conditions: []*jqlpb.Condition{
+				{
+					Requires: []*jqlpb.Filter{
+						{
+							Column: "-> Item",
+							Match: &jqlpb.Filter_EqualMatch{EqualMatch: &jqlpb.EqualMatch{
+								Value: timedb.PrefixTasks + lifeEvents,
+							}},
+						},
+						{
+							Column:  timedb.FieldSkillset,
+							Negated: true,
+							Match: &jqlpb.Filter_EqualMatch{EqualMatch: &jqlpb.EqualMatch{
+								Value: "@{nouns my personal development}",
+							}},
+						},
+						{
+							Column: "A Date",
+							Match: &jqlpb.Filter_GreatherThanMatch{GreatherThanMatch: &jqlpb.GreaterThanMatch{
+								Value: weekAgo,
+							}},
+						},
+					},
+				},
+			},
+			GroupBy: &jqlpb.GroupBy{
+				Groupings: []*jqlpb.RequestedGrouping{
+					{Field: "Relation", Selected: "Child"},
+					{Field: timedb.FieldSkillset},
+				},
+			},
+			OrderBy: "A Date",
+			Dec:     true,
+		}
+		data, err := proto.Marshal(req)
+		if err != nil {
+			return err
+		}
+		cfg.Table = ""
+		cfg.Query = base64.StdEncoding.EncodeToString(data)
+		cfg.VerticalGrouping = false
+		return cfg.SwitchTool("jql", "")
+	}
+	err = g.SetKeybinding("", 'o', gocui.ModNone, goToRecentActivities)
 	if err != nil {
 		return err
 	}

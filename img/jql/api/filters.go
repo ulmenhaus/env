@@ -12,6 +12,11 @@ type filterShim struct {
 	filter *jqlpb.Filter
 	colix  int
 	asMap  map[string]bool
+	// bound is the parsed value of a less than or greater than match
+	// (parsed on first use, with the column's type), or nil if it doesn't
+	// parse
+	bound       types.Entry
+	boundParsed bool
 }
 
 func xor(a, b bool) bool {
@@ -52,9 +57,29 @@ func (f *filterShim) Applies(e []types.Entry) bool {
 			return false
 		}
 		return strings.Contains(strings.ToLower(e[f.colix].Format("")), strings.ToLower(cm.Value))
-
+	case *jqlpb.Filter_LessThanMatch:
+		bound := f.parseBound(e, match.LessThanMatch.Value)
+		return bound != nil && xor(e[f.colix].Compare(bound), f.filter.Negated)
+	case *jqlpb.Filter_GreatherThanMatch:
+		bound := f.parseBound(e, match.GreatherThanMatch.Value)
+		return bound != nil && xor(bound.Compare(e[f.colix]), f.filter.Negated)
 	}
 	return false
+}
+
+// parseBound parses the value of a comparison match as the type of the
+// filtered column (the same way a value typed into the column is parsed)
+func (f *filterShim) parseBound(e []types.Entry, value string) types.Entry {
+	if f.colix < 0 || f.colix >= len(e) {
+		return nil
+	}
+	if !f.boundParsed {
+		f.boundParsed = true
+		if bound, err := e[f.colix].Reverse("", value); err == nil {
+			f.bound = bound
+		}
+	}
+	return f.bound
 }
 
 // IndexHint describes the filter to column indexes. Hints are only given for filters
@@ -184,6 +209,18 @@ func Description(f *jqlpb.Filter) string {
 		return fmt.Sprintf("%s in (%s)", f.Column, strings.Join(match.InMatch.Values, ", "))
 	case *jqlpb.Filter_ContainsMatch:
 		return fmt.Sprintf("%s contains \"%s\"", f.Column, strings.Replace(match.ContainsMatch.Value, "\"", "\\\"", -1))
+	case *jqlpb.Filter_LessThanMatch:
+		op := "<"
+		if f.Negated {
+			op = ">="
+		}
+		return fmt.Sprintf("%s %s \"%s\"", f.Column, op, strings.Replace(match.LessThanMatch.Value, "\"", "\\\"", -1))
+	case *jqlpb.Filter_GreatherThanMatch:
+		op := ">"
+		if f.Negated {
+			op = "<="
+		}
+		return fmt.Sprintf("%s %s \"%s\"", f.Column, op, strings.Replace(match.GreatherThanMatch.Value, "\"", "\\\"", -1))
 	case *jqlpb.Filter_PathToMatch:
 		direction := "descendants"
 		if match.PathToMatch.Reverse {

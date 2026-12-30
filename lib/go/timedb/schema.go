@@ -91,6 +91,7 @@ const (
 	CountsView         = "counts"
 	DomainView         = "Domains"
 	FilterView         = "filters"
+	KeyMapView         = "key_map"
 	LogView            = "log"
 	MetaView           = "meta"
 	NewPlanView        = "new_plan"

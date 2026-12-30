@@ -31,6 +31,7 @@ const (
 	MainViewModeCalendar
 	MainViewModePinResult
 	MainViewModeQueryingForActivityDirect
+	MainViewModeKeyMap
 )
 
 const (
@@ -157,7 +158,11 @@ type MainView struct {
 	// activityInsertAfterPK is the day plan entry the new task's reminder
 	// goes after
 	activityInsertAfterPK string
-	groupUnderCache       map[string]*groupUnderInfo // taskPK → .GroupUnder override info, for tasks in today's view
+	// keyMapReturnMode and keyMapReturnView are where the key map was
+	// opened from (see openKeyMap)
+	keyMapReturnMode MainViewMode
+	keyMapReturnView string
+	groupUnderCache  map[string]*groupUnderInfo // taskPK → .GroupUnder override info, for tasks in today's view
 
 	// ancestorParentCache memoizes treeTasks' resolved parent taskPK (via
 	// .GroupUnder or Primary Goal) for tasks reached only by walking the
@@ -414,6 +419,8 @@ func (mv *MainView) Layout(g *gocui.Gui) error {
 		return mv.pinResultLayout(g)
 	} else if mv.MainViewMode == MainViewModeQueryingForActivityDirect {
 		return mv.activityDirectLayout(g)
+	} else if mv.MainViewMode == MainViewModeKeyMap {
+		return mv.keyMapLayout(g)
 	} else {
 		return mv.listTasksLayout(g)
 	}
@@ -446,6 +453,9 @@ func (mv *MainView) CancelPrompt(g *gocui.Gui) (bool, error) {
 	}
 	if mv.MainViewMode == MainViewModeQueryingForActivityDirect {
 		return true, mv.closeActivityDirect(g)
+	}
+	if mv.MainViewMode == MainViewModeKeyMap {
+		return true, mv.closeKeyMap(g, nil)
 	}
 	if mv.MainViewMode == MainViewModeQueryingForTask {
 		mv.topicQ = ""
@@ -1140,6 +1150,9 @@ func (mv *MainView) SetKeyBindings(g *gocui.Gui) error {
 		return err
 	}
 	if err := mv.setCalendarKeyBindings(g); err != nil {
+		return err
+	}
+	if err := mv.setKeyMapKeyBindings(g); err != nil {
 		return err
 	}
 	return nil

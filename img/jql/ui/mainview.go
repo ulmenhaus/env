@@ -608,7 +608,7 @@ func (mv *MainView) Edit(v *gocui.View, key gocui.Key, ch rune, mod gocui.Modifi
 		}
 		err = mv.goFromSelectedValue(tables, ch == 'U')
 	case '>', '<':
-		err = mv.goFromSelectedValuePath(ch == '<')
+		err = mv.filterFromSelectedValue(ch == '<')
 	case 'f', 'F':
 		row, col := mv.SelectedEntry()
 		filterTarget := mv.response.Rows[row].Entries[col].Formatted
@@ -1136,18 +1136,40 @@ func (mv *MainView) goFromSelectedValue(tables []*jqlpb.TableMeta, reverse bool)
 	return fmt.Errorf("no tables found with corresponding foreign key: %s", selected)
 }
 
-func (mv *MainView) goFromSelectedValuePath(reverse bool) error {
+// filterFromSelectedValue handles "<" (less) and ">": when the selected
+// column is a foreign key into the current table (so its values are edges of
+// a graph on the table) it shows the ancestors ("<") or descendants (">") of
+// the selected row along that column. Otherwise it adds a filter for the
+// rows whose value in the column is less than ("<") or greater than (">")
+// the selected value.
+func (mv *MainView) filterFromSelectedValue(less bool) error {
+	row, col := mv.SelectedEntry()
+	column := mv.response.Columns[col]
+	if column.ForeignTable != "" && column.ForeignTable == mv.request.Table {
+		return mv.goFromSelectedValuePath(column.Name, less)
+	}
+	value := mv.response.Rows[row].Entries[col].Formatted
+	filter := &jqlpb.Filter{Column: column.Name}
+	if less {
+		filter.Match = &jqlpb.Filter_LessThanMatch{LessThanMatch: &jqlpb.LessThanMatch{Value: value}}
+	} else {
+		filter.Match = &jqlpb.Filter_GreatherThanMatch{GreatherThanMatch: &jqlpb.GreaterThanMatch{Value: value}}
+	}
+	mv.request.Conditions[0].Requires = append(mv.request.Conditions[0].Requires, filter)
+	mv.appliedActions = append(mv.appliedActions, queryActionFilter)
+	return mv.updateTableViewContents(true)
+}
+
+// goFromSelectedValuePath shows the ancestors (reverse) or descendants of
+// the selected row along the column, a foreign key into the current table
+func (mv *MainView) goFromSelectedValuePath(column string, reverse bool) error {
 	row, _ := mv.SelectedEntry()
 	selected := mv.response.Rows[row].Entries[api.GetPrimary(mv.response.Columns)]
-	cols := api.GetForeign(mv.response.Columns, mv.request.Table)
-	if len(cols) == 0 {
-		return fmt.Errorf("no self-referential foreign key column found in %s", mv.request.Table)
-	}
 	mv.request.Conditions = []*jqlpb.Condition{
 		{
 			Requires: []*jqlpb.Filter{
 				{
-					Column: mv.response.Columns[cols[0]].Name,
+					Column: column,
 					Match: &jqlpb.Filter_PathToMatch{PathToMatch: &jqlpb.PathToMatch{
 						Value:   selected.Formatted,
 						Reverse: reverse,

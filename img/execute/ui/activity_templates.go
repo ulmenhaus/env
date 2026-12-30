@@ -312,8 +312,12 @@ func (mv *MainView) createActivityTask(tmpl *activityTemplate, direct string) (s
 	return taskPK, nil
 }
 
-// lifeEventsTask returns the pk of the habitual "Track my life events &
+// LifeEventsTask returns the pk of the habitual "Track my life events &
 // practices" task that activities go under
+func (mv *MainView) LifeEventsTask() (string, error) {
+	return mv.lifeEventsTask()
+}
+
 func (mv *MainView) lifeEventsTask() (string, error) {
 	pks, err := mv.taskPKs([]*jqlpb.Filter{
 		{Column: timedb.FieldAction, Match: &jqlpb.Filter_EqualMatch{EqualMatch: &jqlpb.EqualMatch{Value: timedb.ActionTrack}}},

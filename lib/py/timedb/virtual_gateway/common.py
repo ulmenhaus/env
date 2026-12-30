@@ -144,8 +144,27 @@ def _filter_matches(row, f):
     elif match_type == 'in_match':
         values = row[f.column] if row[f.column] else [""]
         return bool(set(f.in_match.values) & set(values))
+    elif match_type in ('less_than_match', 'greather_than_match'):
+        bound = getattr(f, match_type).value
+        value = format_attrs(row.get(f.column, []))
+        bound_num, value_num = _number_or_none(bound), _number_or_none(value)
+        if bound_num is not None:
+            # A numeric bound only compares with numeric values (so e.g.
+            # blanks aren't less than every number)
+            if value_num is None:
+                return False
+            bound, value = bound_num, value_num
+        matches = value < bound if match_type == 'less_than_match' else value > bound
+        return matches ^ f.negated
     else:
         raise ValueError("Unknown filter type", match_type)
+
+
+def _number_or_none(value):
+    try:
+        return float(value)
+    except ValueError:
+        return None
 
 
 def _numeric_sort_value(attrs):
