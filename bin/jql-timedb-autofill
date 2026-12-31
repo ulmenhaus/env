@@ -410,7 +410,7 @@ class HabitModesV2(object):
             if implements:
                 self._write_assertion('Implements', f"{schema.Tables.Tasks} {new_pk}", implements)
 
-    def regularity(self, freq=1, span='Day', sched=None, indirect='', selection=False, adhoc=False, estimate=None):
+    def regularity(self, freq=1, span='Day', sched=None, indirect='', selection=False, adhoc=False):
         track_with_life_events = adhoc  # when adhoc is true it implies this variable is true
         consume_practice = adhoc  # when adhoc is true it implies this variable is true
         if selection:

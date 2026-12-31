@@ -33,6 +33,11 @@ func (f *filterShim) init() {
 }
 
 func (f *filterShim) Applies(e []types.Entry) bool {
+	if f.colix >= len(e) || (f.colix < 0 && !isSearchAll(f.filter)) {
+		// Unknown columns are rejected by validateListRequest, so this is
+		// only a guard against panicking (and taking down the daemon)
+		return false
+	}
 	switch match := f.filter.Match.(type) {
 	case *jqlpb.Filter_EqualMatch:
 		return xor(e[f.colix].Format("user-input") == match.EqualMatch.Value, f.filter.Negated)
@@ -100,6 +105,36 @@ func (f *filterShim) IndexHint() (types.IndexHint, bool) {
 		return types.IndexHint{Column: f.colix, Kind: types.MatchContains, Values: []string{match.ContainsMatch.Value}}, true
 	}
 	return types.IndexHint{}, false
+}
+
+// isSearchAll is true iff the filter, when on a column the table doesn't
+// have, searches every column instead: a contains match (e.g. the UI's
+// "Any field" search)
+func isSearchAll(f *jqlpb.Filter) bool {
+	_, contains := f.Match.(*jqlpb.Filter_ContainsMatch)
+	return contains
+}
+
+// validateListRequest returns an error if the request filters or groups by
+// a column the table doesn't have, which would otherwise index rows out of
+// range
+func validateListRequest(in *jqlpb.ListRowsRequest, t *types.Table) error {
+	for _, condition := range in.GetConditions() {
+		for _, f := range condition.GetRequires() {
+			if isSearchAll(f) {
+				continue
+			}
+			if t.IndexOfField(f.GetColumn()) < 0 {
+				return fmt.Errorf("unknown column %q to filter on in table %q", f.GetColumn(), in.GetTable())
+			}
+		}
+	}
+	for _, grouping := range in.GetGroupBy().GetGroupings() {
+		if t.IndexOfField(grouping.GetField()) < 0 {
+			return fmt.Errorf("unknown column %q to group by in table %q", grouping.GetField(), in.GetTable())
+		}
+	}
+	return nil
 }
 
 func newFilterShim(f *jqlpb.Filter, t *types.Table) *filterShim {

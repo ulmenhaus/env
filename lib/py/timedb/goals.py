@@ -18,14 +18,18 @@ of which is one of
 * an incremental (a task with "incrementality" as its indirect):
   progressing with the furthest value of its child tasks along its
   parameters' range
-* an ad-hoc regularity (a task with "regularity" as its indirect and
-  adhoc=True in its parameters): progressing with each of its finished
-  occurrences, out of the larger of its number of occurrences and the
-  estimate in its parameters (if any) or out of just its number of
-  occurrences once it's finished. Its occurrences are its child tasks and
-  any tasks (wherever they're stored) with a .Habit referencing it. Regularities without adhoc=True are habits rather than
+* a regularity (a task with "regularity" as its indirect) with an
+  estimate (see below) or adhoc=True in its parameters: progressing with
+  each of its finished occurrences out of its number of occurrences. Its
+  occurrences are its child tasks and any tasks (wherever they're stored)
+  with a .Habit referencing it. Other regularities are habits rather than
   workstreams so they're excluded.
 * an ad-hoc task (any other task): done once it's finished
+
+A workstream (task), project plan or workstream of a project plan (noun) may
+have an .Estimate assertion: the number of things it's expected to take.
+While it's unfinished, an estimate greater than its total (e.g. its number
+of occurrences so far) is its total instead.
 
 A project's .Goal assertions reference the goals it contributes to (tasks
 with a goal action, see schema.ProjectManagementValues.is_goal_action). A
@@ -36,6 +40,9 @@ project plans where it's about progress, e.g. in Progress.calculate.)
 
 A .Workstream referencing a noun or a .ProjectPlan referencing a task is
 ignored.
+
+Anything whose status isn't one of schema.unfinished_statuses (so active
+or Pending) is finished.
 
 Progress can be calculated as of a date, counting only the work done before
 then: tasks starting before the date and nouns finished before it. A noun
@@ -110,6 +117,7 @@ _WORKSTREAM_TABLES = {
     PROJECT_PLAN_RELATION: schema.Tables.Nouns,
 }
 PROJECT_CLASS = "@{nouns Project}"
+ESTIMATE_RELATION = ".Estimate"
 BREAKDOWN = "breakdown"
 INCREMENTALITY = "incrementality"
 REGULARITY = "regularity"
@@ -169,10 +177,12 @@ class Progress(object):
 
     def _is_workstream(self, workstream):
         """Whether workstream (a full pk) counts towards progress: anything
-        but a regularity without adhoc=True"""
+        but a regularity with neither an estimate nor adhoc=True"""
         table, pk = client_utils.parse_full_pk(workstream)
         task = self.tasks.get(pk) if table == schema.Tables.Tasks else None
         if task is None or task[schema.Fields.Indirect] != REGULARITY:
+            return True
+        if workstream in self.estimates:
             return True
         return parse_parameters(task[schema.Fields.Parameters]).get(
             "adhoc") is True
@@ -187,6 +197,18 @@ class Progress(object):
             if set(self.project_goals[project]) & set(self.goal_pks) or
             project in self._cycle_projects
         ]
+
+    def status(self, full_pk):
+        """The status of a workstream, project plan, or project (a full pk)
+        or None if it's unknown"""
+        self._load()
+        table, pk = client_utils.parse_full_pk(full_pk)
+        if table == schema.Tables.Tasks:
+            task = self.tasks.get(pk)
+            return task[schema.Fields.Status] if task else None
+        if pk in self.noun_statuses:
+            return self.noun_statuses[pk]
+        return self.project_statuses.get(full_pk)
 
     def describe(self, workstream):
         """A short description of a workstream (a full pk)"""
@@ -240,6 +262,7 @@ class Progress(object):
             ]).items():
                 project_statuses[client_utils.full_pk(
                     schema.Tables.Nouns, pk)] = row[schema.Fields.Status]
+        self.project_statuses = project_statuses
         self.project_workstreams = {project: [] for project in project_statuses}
         self.project_goals = {project: [] for project in project_statuses}
         self._cycle_projects = {
@@ -321,15 +344,29 @@ class Progress(object):
                     self.habit_occurrences[habit].append(occurrence)
         # Nouns under breakdowns and under plans' workstreams
         self.plan_workstreams = {}
+        # Statuses of plans and their workstreams (for their estimates)
+        self.noun_statuses = {}
+        if plans:
+            for pk, noun in self._list(schema.Tables.Nouns, [
+                    _in(schema.Fields.Identifier, plans),
+            ]).items():
+                self.noun_statuses[pk] = noun[schema.Fields.Status]
         for plan in plans:
-            self.plan_workstreams[plan] = list(
-                self._list(schema.Tables.Nouns, [
-                    jql_pb2.Filter(
-                        column=schema.Fields.Parent,
-                        path_to_match=jql_pb2.PathToMatch(value=plan),
-                    ),
-                    _equal(schema.Fields.Feed, 'manual'),
-                ]))
+            plan_workstreams = self._list(schema.Tables.Nouns, [
+                jql_pb2.Filter(
+                    column=schema.Fields.Parent,
+                    path_to_match=jql_pb2.PathToMatch(value=plan),
+                ),
+                _equal(schema.Fields.Feed, 'manual'),
+            ])
+            self.plan_workstreams[plan] = list(plan_workstreams)
+            for pk, noun in plan_workstreams.items():
+                self.noun_statuses[pk] = noun[schema.Fields.Status]
+        self.estimates = self._estimates(
+            [client_utils.full_pk(schema.Tables.Tasks, pk)
+             for pk in task_workstreams] +
+            [client_utils.full_pk(schema.Tables.Nouns, pk)
+             for pk in self.noun_statuses])
         parents = [
             self.tasks[pk][schema.Fields.Direct] for pk in task_workstreams
             if pk in self.tasks and
@@ -355,28 +392,66 @@ class Progress(object):
     def _workstream_progress(self, workstream, before):
         table, pk = client_utils.parse_full_pk(workstream)
         if table == schema.Tables.Nouns:
-            return self._plan_progress(pk, before)
+            return self._with_estimate(workstream,
+                                       self._plan_progress(pk, before),
+                                       self.noun_statuses.get(pk))
         task = self.tasks.get(pk)
         if task is None:
             return ProgressAmount()
         if task[schema.Fields.Indirect] == BREAKDOWN:
-            return self._breakdown_progress(pk, task, before)
-        if task[schema.Fields.Indirect] == INCREMENTALITY:
-            return self._incremental_progress(pk, task, before)
-        if task[schema.Fields.Indirect] == REGULARITY:
-            return self._regularity_progress(pk, task, before)
-        done = _finished(task[schema.Fields.Status]) and _starts_before(
-            task[schema.Fields.ParamStart], before)
-        return ProgressAmount(int(done), 1)
+            progress = self._breakdown_progress(pk, task, before)
+        elif task[schema.Fields.Indirect] == INCREMENTALITY:
+            progress = self._incremental_progress(pk, task, before)
+        elif task[schema.Fields.Indirect] == REGULARITY:
+            progress = self._regularity_progress(pk, task, before)
+        else:
+            done = _finished(task[schema.Fields.Status]) and _starts_before(
+                task[schema.Fields.ParamStart], before)
+            progress = ProgressAmount(int(done), 1)
+        return self._with_estimate(workstream, progress,
+                                   task[schema.Fields.Status])
+
+    def _with_estimate(self, full_pk, progress, status):
+        """The progress of the workstream, plan or plan workstream (a full
+        pk) with the given status, with its estimate as its total if it's
+        unfinished and its estimate is greater than its total"""
+        estimate = self.estimates.get(full_pk)
+        unfinished = status is None or not _finished(status)
+        if estimate is not None and unfinished and estimate > progress.total:
+            return ProgressAmount(progress.progress, estimate)
+        return progress
+
+    def _estimates(self, full_pks):
+        """{full pk: estimate} for those of the full pks with an .Estimate
+        that's an integer (the first by order if there are several)"""
+        estimates = {}
+        if not full_pks:
+            return estimates
+        for assn in self._list(schema.Tables.Assertions, [
+                _equal(schema.Fields.Relation, ESTIMATE_RELATION),
+                _in(schema.Fields.Arg0, full_pks),
+        ], order_by=schema.Fields.Order).values():
+            try:
+                estimate = int(assn[schema.Fields.Arg1])
+            except ValueError:
+                continue
+            estimates.setdefault(assn[schema.Fields.Arg0], estimate)
+        return estimates
 
     def _plan_progress(self, plan, before):
         progress = ProgressAmount()
         for workstream in self.plan_workstreams.get(plan, []):
+            workstream_progress = ProgressAmount()
             for noun, status in self.noun_children[workstream]:
-                progress.total += 1
+                workstream_progress.total += 1
                 if _finished(status) and (before is None or
                                           self._finished_before(noun, before)):
-                    progress.progress += 1
+                    workstream_progress.progress += 1
+            workstream_progress = self._with_estimate(
+                client_utils.full_pk(schema.Tables.Nouns, workstream),
+                workstream_progress, self.noun_statuses.get(workstream))
+            progress.progress += workstream_progress.progress
+            progress.total += workstream_progress.total
         return progress
 
     def _breakdown_progress(self, pk, task, before):
@@ -398,13 +473,7 @@ class Progress(object):
             1 for child in children
             if _finished(child[schema.Fields.Status]) and
             _starts_before(child[schema.Fields.ParamStart], before))
-        total = len(children)
-        if not _finished(task[schema.Fields.Status]):
-            estimate = parse_parameters(task[schema.Fields.Parameters]).get(
-                "estimate")
-            if isinstance(estimate, int):
-                total = max(total, estimate)
-        return ProgressAmount(done, total)
+        return ProgressAmount(done, len(children))
 
     def _incremental_progress(self, pk, task, before):
         param_values = eval(f"dict({task[schema.Fields.Parameters]})")
@@ -497,7 +566,7 @@ def _in(column, values):
 
 
 def _finished(status):
-    return status not in schema.active_statuses()
+    return status not in schema.unfinished_statuses()
 
 
 def _total(progresses):

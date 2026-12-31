@@ -10,6 +10,7 @@ from jql import jql_pb2, jql_pb2_grpc
 
 
 CLASS_COLUMN = "A Class"
+INDIRECT_COLUMN = "Indirect"
 
 
 def _with_class_grouping(request):
@@ -47,13 +48,39 @@ class ReviewBackend(jql_pb2_grpc.JQLServicer):
         progress = goals.Progress(self.client, descendants)
         workstreams, project2progress, goal2progress = progress.calculate()
         rows.update(self._workstream_entries(progress, workstreams))
+        indirects = {
+            row.entries[primary].formatted:
+            row.entries[cmap[schema.Fields.Indirect]].formatted
+            for row in descendants.rows
+        }
+        statuses = {
+            row.entries[primary].formatted:
+            row.entries[cmap[schema.Fields.Status]].formatted
+            for row in descendants.rows
+        }
+        # Satisfied workstreams, projects, and goals are shown in bold
+        satisfied = {
+            f"@{{{workstream}}}"
+            for workstream in workstreams
+            if progress.status(workstream) == schema.Values.StatusSatisfied
+        } | {
+            project for project in project2progress
+            if progress.status(project) == schema.Values.StatusSatisfied
+        } | {
+            goal for goal in goal2progress
+            if statuses.get(goal) == schema.Values.StatusSatisfied
+        }
         rows.update(
             self._project_and_goal_entries(project2progress, goal2progress,
-                                           fields))
+                                           fields, indirects))
         rows.update(self._habit_entries(descendants))
         rows.update(self._stat_entries(descendants, fields))
-        return common.list_rows('vt.review', rows,
-                                _with_class_grouping(request))
+        return common.list_rows(
+            'vt.review',
+            rows,
+            _with_class_grouping(request),
+            foreign_tables={INDIRECT_COLUMN: schema.Tables.Nouns},
+            bold_rows=satisfied)
 
     def _stat_entries(self, tasks, fields):
         primary, cmap = client_utils.list_rows_meta(tasks)
@@ -147,7 +174,9 @@ class ReviewBackend(jql_pb2_grpc.JQLServicer):
         return rows
 
     def _project_and_goal_entries(self, project2progress, goal2progress,
-                                  fields):
+                                  fields, indirects):
+        """Rows for projects and goals; goals also show their task's Indirect
+        (from indirects, the Indirect of each of the cycle's tasks by pk)"""
         entries = {}
         # TODO also display plans in this list
         for project, progress in project2progress.items():
@@ -169,6 +198,7 @@ class ReviewBackend(jql_pb2_grpc.JQLServicer):
                 "A Domain": _domains(fields.get(goal_pk, {})),
                 # TODO full pk not necessary here - remove params and span
                 "Description": [f"@{{tasks {goal_pk}}}"],
+                INDIRECT_COLUMN: [indirects.get(goal_pk, "")],
                 "Progress": [str(progress.progress)],
                 "Total": [str(progress.total)],
                 "Z %": [

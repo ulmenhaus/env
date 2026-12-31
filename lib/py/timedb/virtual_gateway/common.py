@@ -33,6 +33,7 @@ _STATUS_COLORS = {
     "Failed":   "\033[31m",
 }
 _ANSI_RESET = "\033[0m"
+_ANSI_BOLD = "\033[1m"
 
 
 def colorize_status(status):
@@ -176,7 +177,7 @@ def _numeric_sort_value(attrs):
         return None
 
 
-def _mapping_to_row(mapping, fields, display_overrides=None):
+def _mapping_to_row(mapping, fields, display_overrides=None, bold=False):
     display_overrides = display_overrides or {}
     entries = []
     for field in fields:
@@ -185,6 +186,11 @@ def _mapping_to_row(mapping, fields, display_overrides=None):
         display_value = present_attrs(attrs)
         if field in display_overrides and formatted:
             display_value = display_overrides[field](formatted)
+        if bold and display_value:
+            # Any reset in the value (e.g. from a colorized status) ends the
+            # bold so it's restored after each one
+            display_value = _ANSI_BOLD + display_value.replace(
+                _ANSI_RESET, _ANSI_RESET + _ANSI_BOLD) + _ANSI_RESET
         entries.append(jql_pb2.Entry(
             formatted=formatted,
             display_value=display_value,
@@ -259,6 +265,7 @@ def list_rows(
     field_order=None,
     default_order_by=None,
     foreign_tables=None,
+    bold_rows=None,
 ):
     """Builds a ListRowsResponse for a virtual table from rows, a dict of pk
     to a mapping of field to attrs.
@@ -269,7 +276,8 @@ def list_rows(
     default_order_by, the field to sort rows by when the request doesn't
     specify one (otherwise rows are sorted by _pk). Callers may give
     foreign_tables, a map from field to the table its values are pks of, to
-    make those columns foreign columns of that table."""
+    make those columns foreign columns of that table. Callers may give
+    bold_rows, the pks (first _pk value) of rows to display in bold."""
     values = values if values else {}
     foreign_tables = foreign_tables if foreign_tables else {}
     type_of = {k: jql_pb2.EntryType.ENUM for k in values}
@@ -299,7 +307,12 @@ def list_rows(
                                    max_lens,
                                    client=client,
                                    foreign_tables=foreign_tables),
-        rows=[_mapping_to_row(relative, fields, display_overrides) for relative in final],
+        rows=[
+            _mapping_to_row(relative, fields, display_overrides,
+                            bold=bool(bold_rows) and
+                            (relative.get("_pk") or [None])[0] in bold_rows)
+            for relative in final
+        ],
         all=len(rows),
         total=len(grouped),
         groupings=groupings,

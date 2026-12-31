@@ -83,6 +83,12 @@ def active_statuses():
     ]
 
 
+def unfinished_statuses():
+    """Statuses of work that isn't finished: the active statuses and Pending
+    (not yet started), e.g. for counting progress towards goals"""
+    return active_statuses() + [Values.StatusPending]
+
+
 def new_task_statuses():
     """Statuses for tasks that are still new/in-pipeline (as opposed to
     habitual or terminated), and so are timed by their start date rather

@@ -1,10 +1,12 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"net"
 	"os"
+	"runtime/debug"
 
 	"github.com/jroimartin/gocui"
 	"github.com/spf13/cobra"
@@ -14,6 +16,8 @@ import (
 	"github.com/ulmenhaus/env/lib/go/fds"
 	"github.com/ulmenhaus/env/proto/jql/jqlpb"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func main() {
@@ -65,6 +69,7 @@ func runDaemon(cfg *cli.JQLConfig, dbms api.JQL_DBMS) error {
 	sizeOpts := []grpc.ServerOption{
 		grpc.MaxSendMsgSize(cli.MaxPayloadSize),
 		grpc.MaxRecvMsgSize(cli.MaxPayloadSize),
+		grpc.UnaryInterceptor(recoverPanics),
 	}
 	tcpOpts := append([]grpc.ServerOption{}, sizeOpts...)
 	tlsOpt, err := cfg.ServerCredentials()
@@ -101,6 +106,19 @@ func runDaemon(cfg *cli.JQLConfig, dbms api.JQL_DBMS) error {
 		return fmt.Errorf("failed to serve: %v", err)
 	}
 	return nil
+}
+
+// recoverPanics turns a panic while handling a request into an error for
+// that request rather than letting it take down the daemon (along with any
+// writes that haven't been persisted)
+func recoverPanics(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (resp interface{}, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("panic handling %s: %v\n%s", info.FullMethod, r, debug.Stack())
+			err = status.Errorf(codes.Internal, "panic handling %s: %v", info.FullMethod, r)
+		}
+	}()
+	return handler(ctx, req)
 }
 
 func runUI(cfg *cli.JQLConfig, dbms api.JQL_DBMS) error {

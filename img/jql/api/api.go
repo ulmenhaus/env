@@ -74,6 +74,9 @@ func (s *LocalDBMS) ListRows(ctx context.Context, in *jqlpb.ListRowsRequest, opt
 	if err != nil {
 		return nil, err
 	}
+	if err := validateListRequest(in, table); err != nil {
+		return nil, err
+	}
 	var filters []types.Filter
 	if len(in.Conditions) == 1 {
 		for _, filter := range in.Conditions[0].Requires {

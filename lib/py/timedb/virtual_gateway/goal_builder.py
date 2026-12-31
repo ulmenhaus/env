@@ -14,8 +14,9 @@ timedb.goals):
 Projects link to their project plans (nouns) with .ProjectPlan rather than
 .Workstream (see timedb.goals).
 
-Only unfinished resources are listed: those whose status is active (see
-schema.active_statuses). Rows are always grouped by "Resource Type" since
+Only unfinished resources are listed: goals and projects whose status is
+active (see schema.active_statuses) and workstreams whose status is active
+or Pending (see schema.unfinished_statuses). Rows are always grouped by "Resource Type" since
 each type has its own columns, with goals shown first unless another type is
 selected.
 
@@ -28,8 +29,8 @@ Each row shows the derived columns "Resource Type" and Item along with
 * for workstreams: their task's Action, Direct, Indirect, and Parameters
   (as for goals except that Indirect is an enum of the habit modes:
   breakdown, incrementality, and regularity, or empty for an ad-hoc task),
-  their Domain, and the (unfinished) Projects that have them as a
-  .Workstream
+  their Domain, their Estimate, and the (unfinished) Projects that have
+  them as a .Workstream
 
 Since the same entry may be a resource of more than one type (e.g. a task
 that is both a project and a workstream), a row's pk is the JSON encoding of
@@ -52,6 +53,12 @@ The table is read-only except for:
   deduplicated and sorted. Writing to it overwrites the value of the entry's
   .Domain assertion (a bare noun is written as a reference to it) and an
   empty value removes it.
+* the Estimate column of workstreams: the number of things the workstream
+  is expected to take, which is its total for progress while it's
+  unfinished if it's greater than its actual total (see timedb.goals).
+  Writing a whole number overwrites the value of the workstream's .Estimate
+  assertion and an empty value removes it. Incrementing it adds to it (from
+  0 if it has none).
 * the links from projects: their Goal, ProjectPlan, and Workstream columns,
   each an enum of the candidates (unfinished goals; unfinished "Plan for"
   nouns; unfinished breakdown, incrementality, and regularity tasks; along
@@ -104,6 +111,7 @@ TYPE_WORKSTREAM = "workstream"
 TYPES = (TYPE_GOAL, TYPE_PROJECT, TYPE_WORKSTREAM)
 
 DOMAIN_FIELD = "Domain"
+ESTIMATE_FIELD = "Estimate"
 GOAL_FIELD = "Goal"
 WORKSTREAM_FIELD = "Workstream"
 PROJECT_PLAN_FIELD = "ProjectPlan"
@@ -114,7 +122,7 @@ PROJECT_PLAN_FIELD = "ProjectPlan"
 SHOWN_ATTRIBUTES = {
     TYPE_GOAL: [DOMAIN_FIELD],
     TYPE_PROJECT: [DOMAIN_FIELD, GOAL_FIELD, PROJECT_PLAN_FIELD, WORKSTREAM_FIELD],
-    TYPE_WORKSTREAM: [DOMAIN_FIELD],
+    TYPE_WORKSTREAM: [DOMAIN_FIELD, ESTIMATE_FIELD],
 }
 
 PROJECT_RELATION = "Project"
@@ -141,7 +149,7 @@ PROJECTS_LINK = {
 WRITABLE_FIELDS = {
     TYPE_GOAL: {DOMAIN_FIELD, PROJECTS_COLUMN},
     TYPE_PROJECT: {DOMAIN_FIELD, GOAL_FIELD, PROJECT_PLAN_FIELD, WORKSTREAM_FIELD},
-    TYPE_WORKSTREAM: {DOMAIN_FIELD, PROJECTS_COLUMN},
+    TYPE_WORKSTREAM: {DOMAIN_FIELD, ESTIMATE_FIELD, PROJECTS_COLUMN},
 }
 # The columns of goals that are those of their tasks, and the tables of the
 # foreign ones (matching the tasks table's schema)
@@ -164,7 +172,7 @@ TASK_TYPES = (TYPE_GOAL, TYPE_WORKSTREAM)
 HABIT_MODE_PARAMETERS = {
     "breakdown": "level=1, depth=1, cap=None, order=lexical, implements='', cls=''",
     "incrementality": "start=0, end=0, delta=1, success=1, fail=None, fmt='{cur}', sched=None",
-    "regularity": "freq=1, span=day, sched=None, adhoc=False, estimate=None",
+    "regularity": "freq=1, span=day, sched=None, adhoc=False",
 }
 HABIT_MODES = sorted(HABIT_MODE_PARAMETERS)
 # The values of Indirect for the types for which it's an enum
@@ -228,7 +236,7 @@ class GoalBuilderBackend(jql_pb2_grpc.JQLServicer):
             }),
             foreign_tables=foreign_tables,
             field_order=[ITEM_COLUMN] + TASK_COLUMNS + [
-                DOMAIN_FIELD, GOAL_FIELD, PROJECT_PLAN_FIELD,
+                DOMAIN_FIELD, ESTIMATE_FIELD, GOAL_FIELD, PROJECT_PLAN_FIELD,
                 WORKSTREAM_FIELD, PROJECTS_COLUMN
             ],
         )
@@ -259,13 +267,22 @@ class GoalBuilderBackend(jql_pb2_grpc.JQLServicer):
 
     def IncrementEntry(self, request, context):
         """Cycles a workstream's Indirect through its habit modes (as
-        writing it would, see the module docstring)"""
+        writing it would, see the module docstring) or adds to its
+        Estimate"""
         resource_type, full_pk = _parse_row_pk(request.pk)
+        if (resource_type, request.column) == (TYPE_WORKSTREAM, ESTIMATE_FIELD):
+            fields, _ = client_utils.get_fields_for_items(
+                self.client, "", [full_pk], fields=[ESTIMATE_FIELD])
+            current = (fields.get(full_pk, {}).get(ESTIMATE_FIELD) or [""])[0]
+            estimate = max(0, int(_as_estimate(current) or 0) + request.amount)
+            self._write_fields(resource_type, full_pk,
+                               {ESTIMATE_FIELD: str(estimate) if estimate else ""})
+            return jql_pb2.IncrementEntryResponse()
         if (resource_type, request.column) != (TYPE_WORKSTREAM,
                                                schema.Fields.Indirect):
             raise NotImplementedError(
                 f"{TABLE_NAME} only supports incrementing the "
-                f"{schema.Fields.Indirect} of workstreams")
+                f"{schema.Fields.Indirect} and {ESTIMATE_FIELD} of workstreams")
         table, pk = client_utils.parse_full_pk(full_pk)
         tasks = self._list(table, [_equal(schema.Fields.UDescription, pk)])
         if pk not in tasks:
@@ -301,6 +318,9 @@ class GoalBuilderBackend(jql_pb2_grpc.JQLServicer):
             if field == DOMAIN_FIELD:
                 common.overwrite_attribute(self.client, full_pk, field,
                                            _as_noun_ref(value), existing)
+            elif field == ESTIMATE_FIELD:
+                common.overwrite_attribute(self.client, full_pk, field,
+                                           _as_estimate(value), existing)
             elif field == PROJECTS_COLUMN:
                 self._write_projects(PROJECTS_LINK[resource_type], full_pk, value)
             else:
@@ -420,7 +440,8 @@ class GoalBuilderBackend(jql_pb2_grpc.JQLServicer):
         full_pks = list(dict.fromkeys(pk for _, pk in resources))
         fields, _ = client_utils.get_fields_for_items(
             self.client, "", full_pks,
-            fields=[DOMAIN_FIELD, GOAL_FIELD, PROJECT_PLAN_FIELD, WORKSTREAM_FIELD]
+            fields=[DOMAIN_FIELD, ESTIMATE_FIELD, GOAL_FIELD, PROJECT_PLAN_FIELD,
+                    WORKSTREAM_FIELD]
         ) if full_pks else ({}, {})
 
         rows = {}
@@ -556,7 +577,7 @@ class GoalBuilderBackend(jql_pb2_grpc.JQLServicer):
         linked"""
         tasks = self._list(schema.Tables.Tasks, [
             _in(schema.Fields.Indirect, HABIT_MODES),
-            _in(schema.Fields.Status, schema.active_statuses()),
+            _in(schema.Fields.Status, schema.unfinished_statuses()),
         ])
         candidates = {client_utils.foreign_pk(schema.Tables.Tasks, pk) for pk in tasks}
         return sorted(candidates | linked)
@@ -635,7 +656,7 @@ class GoalBuilderBackend(jql_pb2_grpc.JQLServicer):
         ]
         tasks = self._list(schema.Tables.Tasks, [
             _in(schema.Fields.UDescription, referenced_pks),
-            _in(schema.Fields.Status, schema.active_statuses()),
+            _in(schema.Fields.Status, schema.unfinished_statuses()),
         ]) if referenced_pks else {}
         tracks = self._list(schema.Tables.Tasks, [
             _equal(schema.Fields.Action, TRACK_ACTION),
@@ -644,7 +665,7 @@ class GoalBuilderBackend(jql_pb2_grpc.JQLServicer):
         ])
         tracked = self._list(schema.Tables.Tasks, [
             _in(schema.Fields.PrimaryGoal, tracks),
-            _in(schema.Fields.Status, schema.active_statuses()),
+            _in(schema.Fields.Status, schema.unfinished_statuses()),
         ]) if tracks else {}
         order = {full_pk: i for i, full_pk in enumerate(referenced)}
         full_pks = []
@@ -743,6 +764,14 @@ def _is_existing_row(pk):
     except (ValueError, TypeError):
         return False
     return resource_type in TYPES
+
+
+def _as_estimate(value):
+    """An estimate as written to its assertion: a whole number (or empty)"""
+    value = value.strip()
+    if value and not (value.isdigit()):
+        raise ValueError("Estimates must be whole numbers", value)
+    return str(int(value)) if value else ""
 
 
 def _as_noun_ref(value):
